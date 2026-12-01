@@ -1,14 +1,15 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import pg from 'pg';
 
-const jsonSeedPath = path.resolve(process.env.DATA_FILE || './src/data/store.json');
+const backendRoot = path.resolve(import.meta.dirname, '../..');
+const jsonSeedPath = path.resolve(backendRoot, process.env.DATA_FILE || './src/data/store.json');
 const dbPath = process.env.DB_FILE
-  ? path.resolve(process.env.DB_FILE)
+  ? path.resolve(backendRoot, process.env.DB_FILE)
   : process.env.DATA_FILE
-  ? path.resolve(process.env.DATA_FILE.replace(/\.json$/i, '.db'))
-  : path.resolve('./src/data/flowpilot.db');
+  ? path.resolve(backendRoot, process.env.DATA_FILE.replace(/\.json$/i, '.db'))
+  : path.resolve(backendRoot, './src/data/flowpilot.db');
 
 export const DEFAULT_RULES = {
   confidenceThreshold: 0.85,
@@ -20,185 +21,81 @@ export const DEFAULT_RULES = {
 
 export const DEFAULT_WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'fp_wh_dev_2026_flowpilot';
 
-let dbInstance = null;
+const TABLE_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS contacts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS inquiries (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    contact_id TEXT NOT NULL,
+    classification_json TEXT NOT NULL,
+    draft TEXT NOT NULL,
+    status TEXT NOT NULL,
+    decision_reason TEXT,
+    is_edited INTEGER DEFAULT 0,
+    sla_target_hours INTEGER,
+    sla_deadline TEXT,
+    sent_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS webhook_logs (
+    id TEXT PRIMARY KEY,
+    at TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    inquiry_id TEXT,
+    inquiry_status TEXT,
+    channel TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    error TEXT
+  );
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+  );
+`;
 
-function getDb() {
-  if (dbInstance) return dbInstance;
-
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS contacts (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS inquiries (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      subject TEXT NOT NULL,
-      message TEXT NOT NULL,
-      channel TEXT NOT NULL,
-      contact_id TEXT NOT NULL,
-      classification_json TEXT NOT NULL,
-      draft TEXT NOT NULL,
-      status TEXT NOT NULL,
-      decision_reason TEXT,
-      is_edited INTEGER DEFAULT 0,
-      sla_target_hours INTEGER,
-      sla_deadline TEXT,
-      sent_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS audit_logs (
-      id TEXT PRIMARY KEY,
-      type TEXT NOT NULL,
-      entity_id TEXT NOT NULL,
-      detail_json TEXT NOT NULL,
-      at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS webhook_logs (
-      id TEXT PRIMARY KEY,
-      at TEXT NOT NULL,
-      status INTEGER NOT NULL,
-      outcome TEXT NOT NULL,
-      inquiry_id TEXT,
-      inquiry_status TEXT,
-      channel TEXT NOT NULL,
-      latency_ms INTEGER NOT NULL,
-      payload_json TEXT NOT NULL,
-      error TEXT
-    );
-    CREATE TABLE IF NOT EXISTS settings (
-      key TEXT PRIMARY KEY,
-      value_json TEXT NOT NULL
-    );
-  `);
-
-  migrateFromJsonSeed(db);
-  dbInstance = db;
-  return db;
-}
-
-function migrateFromJsonSeed(db) {
-  const existingCount = db.prepare('SELECT COUNT(*) AS count FROM inquiries').get().count;
-  const hasSettings = db.prepare('SELECT COUNT(*) AS count FROM settings').get().count;
-  if (existingCount > 0 || hasSettings > 0 || !fs.existsSync(jsonSeedPath)) return;
-
+function loadSeedData() {
+  if (!fs.existsSync(jsonSeedPath)) return null;
   const raw = JSON.parse(fs.readFileSync(jsonSeedPath, 'utf8'));
-  const seed = {
+  return {
     inquiries: raw.inquiries || [],
     contacts: raw.contacts || [],
     audit: raw.audit || [],
     rules: { ...DEFAULT_RULES, ...(raw.rules || {}) },
-    webhookSecret: raw.webhookSecret || DEFAULT_WEBHOOK_SECRET,
+    webhookSecret: process.env.WEBHOOK_SECRET || raw.webhookSecret || DEFAULT_WEBHOOK_SECRET,
     webhookLogs: raw.webhookLogs || [],
   };
-  saveSnapshot(db, seed);
 }
 
-function saveSnapshot(db, store) {
-  db.exec('BEGIN');
-  try {
-    db.exec('DELETE FROM contacts; DELETE FROM inquiries; DELETE FROM audit_logs; DELETE FROM webhook_logs;');
-
-    const insertContact = db.prepare(
-      'INSERT INTO contacts (id, name, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-    );
-    for (const c of store.contacts) {
-      insertContact.run(c.id, c.name, c.email, c.createdAt, c.updatedAt);
-    }
-
-    const insertInquiry = db.prepare(`
-      INSERT INTO inquiries (
-        id, name, email, subject, message, channel, contact_id,
-        classification_json, draft, status, decision_reason, is_edited,
-        sla_target_hours, sla_deadline, sent_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const item of store.inquiries) {
-      insertInquiry.run(
-        item.id,
-        item.name,
-        item.email,
-        item.subject,
-        item.message,
-        item.channel || 'web_form',
-        item.contactId || '',
-        JSON.stringify(item.classification || {}),
-        item.draft,
-        item.status,
-        item.decisionReason || null,
-        item.isEdited ? 1 : 0,
-        item.slaTargetHours ?? null,
-        item.slaDeadline || null,
-        item.sentAt || null,
-        item.createdAt,
-        item.updatedAt || item.createdAt
-      );
-    }
-
-    const insertAudit = db.prepare(
-      'INSERT INTO audit_logs (id, type, entity_id, detail_json, at) VALUES (?, ?, ?, ?, ?)'
-    );
-    for (const entry of store.audit) {
-      insertAudit.run(entry.id, entry.type, entry.entityId, JSON.stringify(entry.detail || {}), entry.at);
-    }
-
-    const insertWebhook = db.prepare(`
-      INSERT INTO webhook_logs (
-        id, at, status, outcome, inquiry_id, inquiry_status, channel, latency_ms, payload_json, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const wh of store.webhookLogs || []) {
-      insertWebhook.run(
-        wh.id,
-        wh.at,
-        wh.status,
-        wh.outcome,
-        wh.inquiryId || null,
-        wh.inquiryStatus || null,
-        wh.channel || 'unknown',
-        wh.latencyMs || 0,
-        JSON.stringify(wh.payload || {}),
-        wh.error || null
-      );
-    }
-
-    const upsertSetting = db.prepare(
-      'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
-    );
-    upsertSetting.run('rules', JSON.stringify({ ...DEFAULT_RULES, ...(store.rules || {}) }));
-    upsertSetting.run('webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET));
-
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-export function getStorageInfo() {
-  getDb();
-  return { engine: 'sqlite', path: path.basename(dbPath) };
-}
-
-export function readStore() {
-  const db = getDb();
-
-  const contacts = db
-    .prepare('SELECT id, name, email, created_at AS createdAt, updated_at AS updatedAt FROM contacts ORDER BY rowid ASC')
-    .all();
-
-  const inquiries = db
-    .prepare('SELECT * FROM inquiries ORDER BY rowid ASC')
-    .all()
-    .map((row) => ({
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson }) {
+  return {
+    contacts: contacts.map((row) => ({
+      id: row.id,
+      name: row.name,
+      email: row.email,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })),
+    inquiries: inquiries.map((row) => ({
       id: row.id,
       name: row.name,
       email: row.email,
@@ -216,23 +113,15 @@ export function readStore() {
       ...(row.sent_at ? { sentAt: row.sent_at } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-    }));
-
-  const audit = db
-    .prepare('SELECT id, type, entity_id AS entityId, detail_json, at FROM audit_logs ORDER BY rowid ASC')
-    .all()
-    .map((row) => ({
+    })),
+    audit: auditRows.map((row) => ({
       id: row.id,
       type: row.type,
-      entityId: row.entityId,
+      entityId: row.entity_id,
       detail: JSON.parse(row.detail_json),
       at: row.at,
-    }));
-
-  const webhookLogs = db
-    .prepare('SELECT * FROM webhook_logs ORDER BY rowid ASC')
-    .all()
-    .map((row) => ({
+    })),
+    webhookLogs: webhookRows.map((row) => ({
       id: row.id,
       at: row.at,
       status: row.status,
@@ -243,24 +132,244 @@ export function readStore() {
       latencyMs: row.latency_ms,
       payload: JSON.parse(row.payload_json),
       ...(row.error ? { error: row.error } : {}),
-    }));
-
-  const rulesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'rules'").get();
-  const secretRow = db.prepare("SELECT value_json FROM settings WHERE key = 'webhookSecret'").get();
-
-  return {
-    inquiries,
-    contacts,
-    audit,
-    webhookLogs,
-    rules: { ...DEFAULT_RULES, ...(rulesRow ? JSON.parse(rulesRow.value_json) : {}) },
-    webhookSecret: secretRow ? JSON.parse(secretRow.value_json) : DEFAULT_WEBHOOK_SECRET,
+    })),
+    rules: { ...DEFAULT_RULES, ...(rulesJson ? JSON.parse(rulesJson) : {}) },
+    webhookSecret: secretJson ? JSON.parse(secretJson) : DEFAULT_WEBHOOK_SECRET,
   };
 }
 
-export function writeStore(store) {
-  const db = getDb();
-  saveSnapshot(db, store);
+// --- SQLite Adapter (Local & Persistent Disk) ---
+async function createSqliteAdapter() {
+  const { DatabaseSync } = await import('node:sqlite');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec(`PRAGMA journal_mode = WAL; ${TABLE_SCHEMA_SQL}`);
+
+  function write(store) {
+    db.exec('BEGIN');
+    try {
+      db.exec('DELETE FROM contacts; DELETE FROM inquiries; DELETE FROM audit_logs; DELETE FROM webhook_logs;');
+
+      const insContact = db.prepare('INSERT INTO contacts (id, name, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?)');
+      for (const c of store.contacts) insContact.run(c.id, c.name, c.email, c.createdAt, c.updatedAt);
+
+      const insInquiry = db.prepare(`
+        INSERT INTO inquiries (
+          id, name, email, subject, message, channel, contact_id,
+          classification_json, draft, status, decision_reason, is_edited,
+          sla_target_hours, sla_deadline, sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const item of store.inquiries) {
+        insInquiry.run(
+          item.id, item.name, item.email, item.subject, item.message,
+          item.channel || 'web_form', item.contactId || '', JSON.stringify(item.classification || {}),
+          item.draft, item.status, item.decisionReason || null, item.isEdited ? 1 : 0,
+          item.slaTargetHours ?? null, item.slaDeadline || null, item.sentAt || null,
+          item.createdAt, item.updatedAt || item.createdAt
+        );
+      }
+
+      const insAudit = db.prepare('INSERT INTO audit_logs (id, type, entity_id, detail_json, at) VALUES (?, ?, ?, ?, ?)');
+      for (const a of store.audit) insAudit.run(a.id, a.type, a.entityId, JSON.stringify(a.detail || {}), a.at);
+
+      const insWh = db.prepare(`
+        INSERT INTO webhook_logs (
+          id, at, status, outcome, inquiry_id, inquiry_status, channel, latency_ms, payload_json, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const w of store.webhookLogs || []) {
+        insWh.run(
+          w.id, w.at, w.status, w.outcome, w.inquiryId || null, w.inquiryStatus || null,
+          w.channel || 'unknown', w.latencyMs || 0, JSON.stringify(w.payload || {}), w.error || null
+        );
+      }
+
+      const upsert = db.prepare(
+        'INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json'
+      );
+      upsert.run('rules', JSON.stringify({ ...DEFAULT_RULES, ...(store.rules || {}) }));
+      upsert.run('webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET));
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const countInq = db.prepare('SELECT COUNT(*) AS count FROM inquiries').get().count;
+  const countSet = db.prepare('SELECT COUNT(*) AS count FROM settings').get().count;
+  if (countInq === 0 && countSet === 0) {
+    const seed = loadSeedData();
+    if (seed) write(seed);
+  }
+
+  return {
+    info: () => ({ engine: 'sqlite', path: path.basename(dbPath) }),
+    read: async () => {
+      const contacts = db.prepare('SELECT * FROM contacts ORDER BY rowid ASC').all();
+      const inquiries = db.prepare('SELECT * FROM inquiries ORDER BY rowid ASC').all();
+      const auditRows = db.prepare('SELECT * FROM audit_logs ORDER BY rowid ASC').all();
+      const webhookRows = db.prepare('SELECT * FROM webhook_logs ORDER BY rowid ASC').all();
+      const rulesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'rules'").get();
+      const secretRow = db.prepare("SELECT value_json FROM settings WHERE key = 'webhookSecret'").get();
+      return mapRowsToStore({
+        contacts,
+        inquiries,
+        auditRows,
+        webhookRows,
+        rulesJson: rulesRow?.value_json,
+        secretJson: secretRow?.value_json,
+      });
+    },
+    write: async (store) => write(store),
+  };
+}
+
+// --- PostgreSQL Adapter (Render Managed Postgres / External Postgres) ---
+async function createPostgresAdapter(connectionString) {
+  const isLocal = /localhost|127\.0\.0\.1/i.test(connectionString);
+  const pool = new pg.Pool({
+    connectionString,
+    ssl: process.env.PGSSL === 'false' || isLocal ? false : { rejectUnauthorized: false },
+  });
+
+  await pool.query(TABLE_SCHEMA_SQL);
+
+  // Use serial order columns so array ordering matches insertion order reliably across queries
+  await pool.query(`
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+    ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+    ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+    ALTER TABLE webhook_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+  `);
+
+  async function write(store) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM contacts; DELETE FROM inquiries; DELETE FROM audit_logs; DELETE FROM webhook_logs;');
+
+      for (const c of store.contacts) {
+        await client.query(
+          'INSERT INTO contacts (id, name, email, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)',
+          [c.id, c.name, c.email, c.createdAt, c.updatedAt]
+        );
+      }
+
+      for (const item of store.inquiries) {
+        await client.query(
+          `INSERT INTO inquiries (
+            id, name, email, subject, message, channel, contact_id,
+            classification_json, draft, status, decision_reason, is_edited,
+            sla_target_hours, sla_deadline, sent_at, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+          [
+            item.id, item.name, item.email, item.subject, item.message,
+            item.channel || 'web_form', item.contactId || '', JSON.stringify(item.classification || {}),
+            item.draft, item.status, item.decisionReason || null, item.isEdited ? 1 : 0,
+            item.slaTargetHours ?? null, item.slaDeadline || null, item.sentAt || null,
+            item.createdAt, item.updatedAt || item.createdAt,
+          ]
+        );
+      }
+
+      for (const a of store.audit) {
+        await client.query(
+          'INSERT INTO audit_logs (id, type, entity_id, detail_json, at) VALUES ($1, $2, $3, $4, $5)',
+          [a.id, a.type, a.entityId, JSON.stringify(a.detail || {}), a.at]
+        );
+      }
+
+      for (const w of store.webhookLogs || []) {
+        await client.query(
+          `INSERT INTO webhook_logs (
+            id, at, status, outcome, inquiry_id, inquiry_status, channel, latency_ms, payload_json, error
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            w.id, w.at, w.status, w.outcome, w.inquiryId || null, w.inquiryStatus || null,
+            w.channel || 'unknown', w.latencyMs || 0, JSON.stringify(w.payload || {}), w.error || null,
+          ]
+        );
+      }
+
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['rules', JSON.stringify({ ...DEFAULT_RULES, ...(store.rules || {}) })]
+      );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET)]
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const { rows: countInq } = await pool.query('SELECT COUNT(*)::int AS count FROM inquiries');
+  const { rows: countSet } = await pool.query('SELECT COUNT(*)::int AS count FROM settings');
+  if (countInq[0].count === 0 && countSet[0].count === 0) {
+    const seed = loadSeedData();
+    if (seed) await write(seed);
+  }
+
+  return {
+    info: () => ({ engine: 'postgresql', path: 'managed-postgres' }),
+    read: async () => {
+      const [cRes, iRes, aRes, wRes, sRes] = await Promise.all([
+        pool.query('SELECT * FROM contacts ORDER BY seq ASC'),
+        pool.query('SELECT * FROM inquiries ORDER BY seq ASC'),
+        pool.query('SELECT * FROM audit_logs ORDER BY seq ASC'),
+        pool.query('SELECT * FROM webhook_logs ORDER BY seq ASC'),
+        pool.query('SELECT key, value_json FROM settings'),
+      ]);
+      const settingsMap = Object.fromEntries(sRes.rows.map((r) => [r.key, r.value_json]));
+      return mapRowsToStore({
+        contacts: cRes.rows,
+        inquiries: iRes.rows,
+        auditRows: aRes.rows,
+        webhookRows: wRes.rows,
+        rulesJson: settingsMap.rules,
+        secretJson: settingsMap.webhookSecret,
+      });
+    },
+    write,
+  };
+}
+
+let adapterPromise = null;
+
+async function getAdapter() {
+  if (!adapterPromise) {
+    adapterPromise = process.env.DATABASE_URL
+      ? createPostgresAdapter(process.env.DATABASE_URL)
+      : createSqliteAdapter();
+  }
+  return adapterPromise;
+}
+
+export async function initStore() {
+  await getAdapter();
+}
+
+export async function getStorageInfo() {
+  const adapter = await getAdapter();
+  return adapter.info();
+}
+
+export async function readStore() {
+  const adapter = await getAdapter();
+  return adapter.read();
+}
+
+export async function writeStore(store) {
+  const adapter = await getAdapter();
+  return adapter.write(store);
 }
 
 export function logAudit(store, type, entityId, detail) {

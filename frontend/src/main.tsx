@@ -44,7 +44,8 @@ import {
 } from 'lucide-react';
 import './styles/app.css';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
+const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
 
 type ChannelType = 'web_form' | 'email' | 'whatsapp' | 'stripe_webhook';
 type OperatorRole = 'supervisor' | 'agent' | 'auditor';
@@ -692,9 +693,9 @@ function App() {
   function getWebhookSnippet() {
     const tokenText = webhookInfo.isMasked ? 'YOUR_SUPERVISOR_TOKEN' : webhookInfo.token;
     if (snippetMode === 'curl') {
-      return `curl -X POST "${API}${webhookInfo.endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-webhook-token: ${tokenText}" \\\n  -d '{"name":"Ada Lovelace","email":"ada@analytical.io","subject":"Billing invoice question","message":"Please verify our March enterprise invoice total.","channel":"email"}'`;
+      return `curl -X POST "${PUBLIC_API_URL}${webhookInfo.endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-webhook-token: ${tokenText}" \\\n  -d '{"name":"Ada Lovelace","email":"ada@analytical.io","subject":"Billing invoice question","message":"Please verify our March enterprise invoice total.","channel":"email"}'`;
     }
-    return `await fetch("${API}${webhookInfo.endpoint}", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "x-webhook-token": "${tokenText}"\n  },\n  body: JSON.stringify({\n    name: "Ada Lovelace",\n    email: "ada@analytical.io",\n    subject: "Billing invoice question",\n    message: "Please verify our March enterprise invoice total.",\n    channel: "email"\n  })\n});`;
+    return `await fetch("${PUBLIC_API_URL}${webhookInfo.endpoint}", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "x-webhook-token": "${tokenText}"\n  },\n  body: JSON.stringify({\n    name: "Ada Lovelace",\n    email: "ada@analytical.io",\n    subject: "Billing invoice question",\n    message: "Please verify our March enterprise invoice total.",\n    channel: "email"\n  })\n});`;
   }
 
   // Export to CSV
@@ -1468,11 +1469,11 @@ function App() {
                 <div className="webhook-kv">
                   <span className="webhook-k-label">Endpoint URL</span>
                   <div className="webhook-k-box">
-                    <code>{`${API}${webhookInfo.endpoint}`}</code>
+                    <code>{`${PUBLIC_API_URL}${webhookInfo.endpoint}`}</code>
                     <button
                       type="button"
                       className="chip"
-                      onClick={() => void copyToClipboard('url', `${API}${webhookInfo.endpoint}`)}
+                      onClick={() => void copyToClipboard('url', `${PUBLIC_API_URL}${webhookInfo.endpoint}`)}
                     >
                       <Copy size={12} /> {copiedKey === 'url' ? 'Copied' : 'Copy'}
                     </button>

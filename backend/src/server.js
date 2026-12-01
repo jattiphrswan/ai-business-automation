@@ -1,19 +1,46 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES } from './services/store.js';
+import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES } from './services/store.js';
 import { analyzeAndDraft } from './services/ai.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
 const frontendOrigin = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
+const allowedOrigins = new Set(
+  [frontendOrigin, process.env.RENDER_EXTERNAL_URL, 'http://localhost:5173'].filter(Boolean)
+);
 
-app.use(helmet());
-app.use(cors({ origin: frontendOrigin, credentials: true }));
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+        imgSrc: ["'self'", 'data:'],
+        connectSrc: ["'self'", ...allowedOrigins],
+      },
+    },
+  })
+);
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+      return callback(null, true);
+    },
+    credentials: true,
+  })
+);
 app.use(express.json({ limit: '64kb' }));
+
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 // Input validation schemas
 const inquirySchema = z.object({
@@ -56,15 +83,17 @@ function getActor(req) {
 }
 
 // System & Metrics
-app.get('/api/health', (_req, res) => res.json({
-  ok: true,
-  mode: process.env.GEMINI_API_KEY ? 'gemini-ai' : process.env.OPENAI_API_KEY ? 'openai' : 'smart-rules',
-  storage: getStorageInfo(),
-  timestamp: new Date().toISOString(),
+app.get('/api/health', wrap(async (_req, res) => {
+  res.json({
+    ok: true,
+    mode: process.env.GEMINI_API_KEY ? 'gemini-ai' : process.env.OPENAI_API_KEY ? 'openai' : 'smart-rules',
+    storage: await getStorageInfo(),
+    timestamp: new Date().toISOString(),
+  });
 }));
 
-app.get('/api/dashboard', (_req, res) => {
-  const store = readStore();
+app.get('/api/dashboard', wrap(async (_req, res) => {
+  const store = await readStore();
   const pending = store.inquiries.filter((item) => item.status === 'pending_approval').length;
   const approved = store.inquiries.filter((item) => item.status === 'approved').length;
   const sent = store.inquiries.filter((item) => item.status === 'sent').length;
@@ -75,20 +104,20 @@ app.get('/api/dashboard', (_req, res) => {
     sent,
     contacts: store.contacts.length,
   });
-});
+}));
 
 // Inquiries & Contacts & Audit
-app.get('/api/inquiries', (_req, res) => res.json(readStore().inquiries));
-app.get('/api/contacts', (_req, res) => res.json(readStore().contacts));
-app.get('/api/approvals', (_req, res) => {
-  const store = readStore();
+app.get('/api/inquiries', wrap(async (_req, res) => res.json((await readStore()).inquiries)));
+app.get('/api/contacts', wrap(async (_req, res) => res.json((await readStore()).contacts)));
+app.get('/api/approvals', wrap(async (_req, res) => {
+  const store = await readStore();
   res.json(store.inquiries.filter((item) => item.status === 'pending_approval'));
-});
-app.get('/api/audit', (_req, res) => res.json(readStore().audit));
-app.get('/api/rules', (_req, res) => res.json(readStore().rules));
+}));
+app.get('/api/audit', wrap(async (_req, res) => res.json((await readStore()).audit)));
+app.get('/api/rules', wrap(async (_req, res) => res.json((await readStore()).rules)));
 
 // Update Automation Rules & SLA Thresholds (Supervisor only)
-app.patch('/api/rules', (req, res) => {
+app.patch('/api/rules', wrap(async (req, res) => {
   const actor = getActor(req);
   if (actor.role !== 'supervisor') {
     return res.status(403).json({ error: 'Supervisor authority is required to change automation rules or SLA thresholds.' });
@@ -100,16 +129,16 @@ app.patch('/api/rules', (req, res) => {
     return res.status(400).json({ error: 'Invalid rule configuration', issues: parsed.error.flatten() });
   }
 
-  const store = readStore();
+  const store = await readStore();
   store.rules = parsed.data;
   logAudit(store, 'rules_updated', 'automation-rules', {
     ...parsed.data,
     actor: actor.name,
     role: actor.role,
   });
-  writeStore(store);
+  await writeStore(store);
   res.json(store.rules);
-});
+}));
 
 // Shared Inquiry Intake Pipeline (UI + Webhooks)
 async function ingestInquiry(store, data, source = 'ui') {
@@ -187,9 +216,9 @@ app.post('/api/inquiries', async (req, res, next) => {
       return res.status(400).json({ error: 'Validation failed', issues: parsed.error.flatten() });
     }
 
-    const store = readStore();
+    const store = await readStore();
     const inquiry = await ingestInquiry(store, parsed.data, 'ui');
-    writeStore(store);
+    await writeStore(store);
     res.status(201).json(inquiry);
   } catch (err) {
     next(err);
@@ -197,7 +226,7 @@ app.post('/api/inquiries', async (req, res, next) => {
 });
 
 // Edit Draft Before Approval
-app.patch('/api/inquiries/:id/draft', (req, res) => {
+app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
   const actor = getActor(req);
   if (actor.role === 'auditor') {
     return res.status(403).json({ error: 'Auditors have read-only access and cannot modify drafts.' });
@@ -208,7 +237,7 @@ app.patch('/api/inquiries/:id/draft', (req, res) => {
     return res.status(400).json({ error: 'Invalid draft content', issues: parsed.error.flatten() });
   }
 
-  const store = readStore();
+  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
@@ -221,18 +250,18 @@ app.patch('/api/inquiries/:id/draft', (req, res) => {
   inquiry.isEdited = true;
 
   logAudit(store, 'draft_edited', inquiry.id, { actor: actor.name, role: actor.role });
-  writeStore(store);
+  await writeStore(store);
   res.json(inquiry);
-});
+}));
 
 // Human Decisions (Approve / Reject)
-function handleDecision(req, res, decision) {
+async function handleDecision(req, res, decision) {
   const actor = getActor(req);
   if (actor.role !== 'supervisor') {
     return res.status(403).json({ error: 'Supervisor authority is required to approve or reject drafts.' });
   }
 
-  const store = readStore();
+  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
@@ -250,21 +279,21 @@ function handleDecision(req, res, decision) {
   if (reason) inquiry.decisionReason = reason;
 
   logAudit(store, `draft_${decision}`, inquiry.id, { reason, actor: actor.name, role: actor.role });
-  writeStore(store);
+  await writeStore(store);
   res.json(inquiry);
 }
 
-app.post('/api/approvals/:id/approve', (req, res) => handleDecision(req, res, 'approved'));
-app.post('/api/approvals/:id/reject', (req, res) => handleDecision(req, res, 'rejected'));
+app.post('/api/approvals/:id/approve', wrap((req, res) => handleDecision(req, res, 'approved')));
+app.post('/api/approvals/:id/reject', wrap((req, res) => handleDecision(req, res, 'rejected')));
 
 // Send Approved Draft to Customer
-app.post('/api/inquiries/:id/send', (req, res) => {
+app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
   const actor = getActor(req);
   if (actor.role !== 'supervisor') {
     return res.status(403).json({ error: 'Supervisor authority is required to dispatch responses to customers.' });
   }
 
-  const store = readStore();
+  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
@@ -282,12 +311,12 @@ app.post('/api/inquiries/:id/send', (req, res) => {
     role: actor.role,
   });
 
-  writeStore(store);
+  await writeStore(store);
   res.json(inquiry);
-});
+}));
 
 // Bulk Batch Actions (Approve or Send multiple inquiries atomically)
-app.post('/api/inquiries/bulk', (req, res) => {
+app.post('/api/inquiries/bulk', wrap(async (req, res) => {
   const actor = getActor(req);
   if (actor.role !== 'supervisor') {
     return res.status(403).json({ error: 'Supervisor authority is required for bulk actions.' });
@@ -300,7 +329,7 @@ app.post('/api/inquiries/bulk', (req, res) => {
 
   const { ids, action } = parsed.data;
   const targetIds = new Set(ids);
-  const store = readStore();
+  const store = await readStore();
   const now = new Date().toISOString();
   const updatedIds = [];
 
@@ -326,7 +355,7 @@ app.post('/api/inquiries/bulk', (req, res) => {
       actor: actor.name,
       role: actor.role,
     });
-    writeStore(store);
+    await writeStore(store);
   }
 
   res.json({
@@ -335,7 +364,7 @@ app.post('/api/inquiries/bulk', (req, res) => {
     skippedCount: ids.length - updatedIds.length,
     updatedIds,
   });
-});
+}));
 
 // Webhook Config & Live Payload Debugger
 function maskToken(token) {
@@ -350,33 +379,33 @@ function isValidWebhookToken(provided, expected) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-app.get('/api/webhooks', (req, res) => {
+app.get('/api/webhooks', wrap(async (req, res) => {
   const actor = getActor(req);
-  const store = readStore();
+  const store = await readStore();
   res.json({
     endpoint: '/api/webhooks/incoming',
     token: actor.role === 'supervisor' ? store.webhookSecret : maskToken(store.webhookSecret),
     isMasked: actor.role !== 'supervisor',
     recentLogs: store.webhookLogs,
   });
-});
+}));
 
-app.post('/api/webhooks/rotate', (req, res) => {
+app.post('/api/webhooks/rotate', wrap(async (req, res) => {
   const actor = getActor(req);
   if (actor.role !== 'supervisor') {
     return res.status(403).json({ error: 'Supervisor authority is required to rotate webhook tokens.' });
   }
-  const store = readStore();
+  const store = await readStore();
   store.webhookSecret = `fp_wh_${crypto.randomBytes(12).toString('hex')}`;
   logAudit(store, 'webhook_token_rotated', 'webhook-config', { actor: actor.name, role: actor.role });
-  writeStore(store);
+  await writeStore(store);
   res.json({ token: store.webhookSecret });
-});
+}));
 
 app.post('/api/webhooks/incoming', async (req, res, next) => {
   const startedAt = Date.now();
   try {
-    const store = readStore();
+    const store = await readStore();
     const bearer = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
       ? req.headers.authorization.slice(7).trim()
       : '';
@@ -391,7 +420,7 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
         payload: req.body || {},
         error: 'Invalid or missing x-webhook-token header',
       });
-      writeStore(store);
+      await writeStore(store);
       return res.status(401).json({ error: 'Invalid or missing webhook token' });
     }
 
@@ -414,7 +443,7 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
         payload: raw,
         error: 'Payload failed inquiry validation',
       });
-      writeStore(store);
+      await writeStore(store);
       return res.status(400).json({ error: 'Webhook payload validation failed', issues: parsed.error.flatten() });
     }
 
@@ -428,7 +457,7 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
       latencyMs: Date.now() - startedAt,
       payload: raw,
     });
-    writeStore(store);
+    await writeStore(store);
 
     res.status(201).json({
       ok: true,
@@ -442,6 +471,16 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
   }
 });
 
+// Serve built frontend static bundle in production (Render single-service deploy)
+const frontendDistDir = path.resolve(import.meta.dirname, '../../frontend/dist');
+if (fs.existsSync(path.join(frontendDistDir, 'index.html'))) {
+  app.use(express.static(frontendDistDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(frontendDistDir, 'index.html'));
+  });
+}
+
 // Error handling
 app.use((err, _req, res, _next) => {
   if (err?.type === 'entity.parse.failed' || err?.status === 400) {
@@ -451,6 +490,13 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-app.listen(port, () => {
-  console.log(`FlowPilot API active at http://localhost:${port}`);
-});
+initStore()
+  .then(() => {
+    app.listen(port, () => {
+      console.log(`FlowPilot API active at http://localhost:${port}`);
+    });
+  })
+  .catch((err) => {
+    console.error('Failed to initialize storage:', err);
+    process.exit(1);
+  });
