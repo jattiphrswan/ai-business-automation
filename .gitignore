@@ -5,3 +5,6 @@ node_modules/
 dist/
 .DS_Store
 backend/src/data/store.json.tmp
+backend/src/data/*.db
+backend/src/data/*.db-wal
+backend/src/data/*.db-shm

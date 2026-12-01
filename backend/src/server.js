@@ -4,7 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { readStore, writeStore, logAudit, recordWebhookLog, DEFAULT_RULES } from './services/store.js';
+import { readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES } from './services/store.js';
 import { analyzeAndDraft } from './services/ai.js';
 
 const app = express();
@@ -59,6 +59,7 @@ function getActor(req) {
 app.get('/api/health', (_req, res) => res.json({
   ok: true,
   mode: process.env.GEMINI_API_KEY ? 'gemini-ai' : process.env.OPENAI_API_KEY ? 'openai' : 'smart-rules',
+  storage: getStorageInfo(),
   timestamp: new Date().toISOString(),
 }));
 

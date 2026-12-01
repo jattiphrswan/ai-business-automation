@@ -233,9 +233,13 @@ function App() {
   // RBAC State
   const [currentRole, setCurrentRole] = useState<OperatorRole>('supervisor');
 
-  // Email Dispatch Modal State
+  // Email Dispatch & Reject Modal State
   const [sendModalInquiry, setSendModalInquiry] = useState<Inquiry | null>(null);
   const [sendSuccessReceipt, setSendSuccessReceipt] = useState<string | null>(null);
+  const [rejectModalInquiry, setRejectModalInquiry] = useState<Inquiry | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [rejecting, setRejecting] = useState(false);
+  const [storageEngine, setStorageEngine] = useState<string>('sqlite');
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -252,13 +256,14 @@ function App() {
     setLoading(true);
     const activeRole = roleOverride || currentRole;
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks] = await Promise.all([
+      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth] = await Promise.all([
         fetch(`${API}/api/inquiries`),
         fetch(`${API}/api/dashboard`),
         fetch(`${API}/api/contacts`),
         fetch(`${API}/api/audit`),
         fetch(`${API}/api/rules`),
         fetch(`${API}/api/webhooks`, { headers: { 'X-Actor-Role': activeRole } }),
+        fetch(`${API}/api/health`),
       ]);
 
       if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
@@ -273,6 +278,10 @@ function App() {
         setRulesDraft(fetchedRules);
       }
       if (resWebhooks.ok) setWebhookInfo(await resWebhooks.json());
+      if (resHealth.ok) {
+        const healthData = await resHealth.json();
+        if (healthData?.storage?.engine) setStorageEngine(healthData.storage.engine);
+      }
       if (clearFeedback) setFeedback(null);
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
@@ -363,19 +372,19 @@ function App() {
   }
 
   // Handle Approve or Reject
-  async function handleDecision(id: string, action: 'approve' | 'reject') {
+  async function handleDecision(id: string, action: 'approve' | 'reject', providedReason = '') {
     if (currentRole !== 'supervisor') {
       setFeedback({ text: 'Supervisor authority is required to approve or reject drafts.', type: 'error' });
       return;
     }
 
-    let reason = '';
-    if (action === 'reject') {
-      const input = window.prompt('Please provide a reason for rejecting this draft:');
-      if (!input?.trim()) return;
-      reason = input.trim();
+    const reason = providedReason.trim();
+    if (action === 'reject' && !reason) {
+      setFeedback({ text: 'Please enter a reason before rejecting this draft.', type: 'error' });
+      return;
     }
 
+    if (action === 'reject') setRejecting(true);
     try {
       const res = await fetch(`${API}/api/approvals/${id}/${action}`, {
         method: 'POST',
@@ -391,10 +400,16 @@ function App() {
         throw new Error(errData.error || 'Failed to process approval decision.');
       }
 
+      if (action === 'reject') {
+        setRejectModalInquiry(null);
+        setRejectReason('');
+      }
       setFeedback({ text: `Draft successfully ${action}d.`, type: 'success' });
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      if (action === 'reject') setRejecting(false);
     }
   }
 
@@ -759,6 +774,7 @@ function App() {
         sentTotal: 0,
         rejectionCount: 0,
         avgConfidence: 0,
+        slaBreachedCount: 0,
         channels: [],
       };
     }
@@ -768,6 +784,7 @@ function App() {
     let highPriorityCount = 0;
     let escalationCount = 0;
     let confidenceSum = 0;
+    let slaBreachedCount = 0;
 
     inquiries.forEach((item) => {
       const cat = item.classification.category.toLowerCase();
@@ -777,6 +794,7 @@ function App() {
 
       if (item.classification.priority === 'high') highPriorityCount++;
       if (item.classification.requiresApproval) escalationCount++;
+      if (getSlaStatus(item).state === 'breached') slaBreachedCount++;
       confidenceSum += item.classification.confidence || 0.75;
     });
 
@@ -805,8 +823,9 @@ function App() {
       sentTotal,
       rejectedCount,
       avgConfidence: Math.round((confidenceSum / total) * 100),
+      slaBreachedCount,
     };
-  }, [inquiries]);
+  }, [inquiries, rules]);
 
   // Channel Icon helper
   function renderChannelBadge(channel?: ChannelType) {
@@ -1171,7 +1190,7 @@ function App() {
                   <Percent size={16} className="text-success" />
                 </div>
                 <h3>{analyticsData.approvedTotal > 0 ? Math.round((analyticsData.sentTotal / analyticsData.approvedTotal) * 100) : 100}%</h3>
-                <p>Approved responses dispatched to customers</p>
+                <p>Approved responses dispatched ({analyticsData.slaBreachedCount} active SLA breaches)</p>
               </div>
             </div>
 
@@ -1949,7 +1968,10 @@ function App() {
                                 <button
                                   type="button"
                                   className="btn-reject"
-                                  onClick={() => void handleDecision(item.id, 'reject')}
+                                  onClick={() => {
+                                    setRejectModalInquiry(item);
+                                    setRejectReason('');
+                                  }}
                                 >
                                   <X size={15} />
                                   <span>Reject</span>
@@ -2083,9 +2105,67 @@ function App() {
           </div>
         )}
 
+        {/* REJECT DRAFT MODAL */}
+        {rejectModalInquiry && (
+          <div className="modal-overlay" onClick={() => !rejecting && setRejectModalInquiry(null)}>
+            <div className="modal-container" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title">
+                  <AlertTriangle size={18} />
+                  <h3>Reject AI Draft</h3>
+                </div>
+                <button
+                  className="modal-close"
+                  onClick={() => !rejecting && setRejectModalInquiry(null)}
+                  disabled={rejecting}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className="modal-body">
+                <p className="rule-desc" style={{ marginBottom: 12 }}>
+                  Provide a compliance or quality reason for rejecting <strong>{rejectModalInquiry.subject}</strong>.
+                </p>
+                <div className="form-group">
+                  <label htmlFor="reject-reason-input">Rejection Reason</label>
+                  <textarea
+                    id="reject-reason-input"
+                    className="draft-textarea"
+                    rows={4}
+                    placeholder="e.g. Refund amount needs billing verification before replying."
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn-cancel"
+                  onClick={() => setRejectModalInquiry(null)}
+                  disabled={rejecting}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn-reject"
+                  disabled={rejecting || !rejectReason.trim()}
+                  onClick={() => void handleDecision(rejectModalInquiry.id, 'reject', rejectReason)}
+                >
+                  <X size={15} />
+                  <span>{rejecting ? 'Rejecting...' : 'Confirm Rejection'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Footer */}
         <footer className="footer-credits">
-          FlowPilot Enterprise Automation · Deterministic Safety Guards Active
+          FlowPilot Enterprise Automation · {storageEngine.toUpperCase()} Relational Storage Active
         </footer>
       </main>
     </div>
