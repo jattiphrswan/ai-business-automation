@@ -183,6 +183,10 @@ function App() {
   const [rules, setRules] = useState<RulesConfig>(DEFAULT_RULES);
   const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
   const [savingRules, setSavingRules] = useState(false);
+
+  // Bulk batch selection state
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkLoading, setBulkLoading] = useState(false);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sendingId, setSendingId] = useState<string | null>(null);
@@ -209,7 +213,7 @@ function App() {
   const [savingDraft, setSavingDraft] = useState(false);
 
   // Fetch all data
-  async function fetchData() {
+  async function fetchData(clearFeedback = false) {
     setLoading(true);
     try {
       const [resInquiries, resMetrics, resContacts, resAudit, resRules] = await Promise.all([
@@ -231,7 +235,7 @@ function App() {
         setRules(fetchedRules);
         setRulesDraft(fetchedRules);
       }
-      setFeedback(null);
+      if (clearFeedback) setFeedback(null);
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -513,6 +517,58 @@ function App() {
     );
   }
 
+  // Bulk Selection & Batch Actions
+  function toggleSelectId(id: string) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  }
+
+  function toggleSelectAllVisible() {
+    const visibleIds = displayedList.map((item) => item.id);
+    const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
+    if (allSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    }
+  }
+
+  async function handleBulkAction(action: 'approve' | 'send') {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Supervisor authority is required for bulk actions.', type: 'error' });
+      return;
+    }
+    if (selectedIds.length === 0) return;
+
+    setBulkLoading(true);
+    try {
+      const res = await fetch(`${API}/api/inquiries/bulk`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({ ids: selectedIds, action }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Bulk operation failed.');
+
+      const verb = action === 'approve' ? 'approved' : 'dispatched';
+      setFeedback({
+        text:
+          data.processedCount > 0
+            ? `Bulk ${action}: ${data.processedCount} ${data.processedCount === 1 ? 'item' : 'items'} ${verb}${data.skippedCount > 0 ? ` (${data.skippedCount} skipped)` : ''}.`
+            : `No selected items were eligible to ${action}.`,
+        type: data.processedCount > 0 ? 'success' : 'error',
+      });
+      setSelectedIds([]);
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setBulkLoading(false);
+    }
+  }
+
   // Export to CSV
   function handleExportCSV() {
     if (currentRole === 'agent') {
@@ -675,6 +731,14 @@ function App() {
 
   return (
     <div className="app-container">
+      {mobileMenuOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       {/* Sidebar Navigation */}
       <aside className={`sidebar ${mobileMenuOpen ? 'open' : ''}`}>
         <div className="brand">
@@ -685,6 +749,14 @@ function App() {
             <h3>FlowPilot</h3>
             <span>AI AUTOMATION</span>
           </div>
+          <button
+            type="button"
+            className="mobile-close-btn"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close navigation"
+          >
+            <X size={18} />
+          </button>
         </div>
 
         <nav className="nav-links">
@@ -819,7 +891,7 @@ function App() {
               <Download size={15} />
               <span>Export CSV</span>
             </button>
-            <button className="btn-secondary" onClick={() => void fetchData()} disabled={loading}>
+            <button className="btn-secondary" onClick={() => void fetchData(true)} disabled={loading}>
               <RefreshCw size={15} className={loading ? 'spin' : ''} />
               <span>Refresh</span>
             </button>
@@ -1189,7 +1261,7 @@ function App() {
                         key={cat}
                         type="button"
                         disabled={currentRole !== 'supervisor'}
-                        className={`filter-chip ${active ? 'active' : ''}`}
+                        className={`chip ${active ? 'active' : ''}`}
                         onClick={() => toggleFlaggedCategory(cat)}
                       >
                         {active ? '✓ ' : '+ '}
@@ -1362,7 +1434,7 @@ function App() {
 
                     <div className="chip-group">
                       <span className="chip-label">Status:</span>
-                      {['all', 'draft_ready', 'pending_approval', 'approved', 'sent'].map((st) => (
+                      {['all', 'draft_ready', 'pending_approval', 'approved', 'rejected', 'sent'].map((st) => (
                         <button
                           key={st}
                           className={`chip ${selectedStatus === st ? 'active' : ''}`}
@@ -1372,6 +1444,57 @@ function App() {
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {displayedList.length > 0 && (
+                  <div className="bulk-toolbar">
+                    <label className="bulk-select-all">
+                      <input
+                        type="checkbox"
+                        checked={displayedList.length > 0 && displayedList.every((item) => selectedIds.includes(item.id))}
+                        onChange={toggleSelectAllVisible}
+                      />
+                      <span>Select all visible ({displayedList.length})</span>
+                    </label>
+
+                    {selectedIds.length > 0 && (
+                      <div className="bulk-actions">
+                        <span className="bulk-count">{selectedIds.length} selected</span>
+                        {currentRole === 'supervisor' ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-bulk approve"
+                              disabled={bulkLoading}
+                              onClick={() => void handleBulkAction('approve')}
+                            >
+                              <Check size={13} />
+                              <span>Approve Selected</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-bulk send"
+                              disabled={bulkLoading}
+                              onClick={() => void handleBulkAction('send')}
+                            >
+                              <Mail size={13} />
+                              <span>Dispatch Selected</span>
+                            </button>
+                          </>
+                        ) : (
+                          <span className="bulk-locked">Supervisor role needed for batch actions</span>
+                        )}
+                        <button
+                          type="button"
+                          className="chip"
+                          disabled={bulkLoading}
+                          onClick={() => setSelectedIds([])}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1394,13 +1517,25 @@ function App() {
                     const isEditingThisDraft = editingDraftId === item.id;
 
                     return (
-                      <article className="inquiry-card" key={item.id}>
+                      <article
+                        className={`inquiry-card ${selectedIds.includes(item.id) ? 'selected' : ''}`}
+                        key={item.id}
+                      >
                         <div className="inquiry-header">
-                          <div>
-                            <h4>{item.subject}</h4>
-                            <span className="contact-info">
-                              {item.name} · {item.email}
-                            </span>
+                          <div className="inquiry-title-row">
+                            <input
+                              type="checkbox"
+                              className="inquiry-checkbox"
+                              aria-label={`Select inquiry ${item.subject}`}
+                              checked={selectedIds.includes(item.id)}
+                              onChange={() => toggleSelectId(item.id)}
+                            />
+                            <div>
+                              <h4>{item.subject}</h4>
+                              <span className="contact-info">
+                                {item.name} · {item.email}
+                              </span>
+                            </div>
                           </div>
                           <span className={`status-badge ${item.status}`}>
                             {item.status.replace('_', ' ')}
@@ -1527,7 +1662,7 @@ function App() {
                         </div>
 
                         {/* Approval Queue Controls with RBAC protection */}
-                        {item.status === 'pending_approval' && (
+                        {(item.status === 'pending_approval' || item.status === 'draft_ready') && (
                           <div className="decision-actions">
                             {currentRole === 'supervisor' ? (
                               <>

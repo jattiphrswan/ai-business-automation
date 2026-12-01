@@ -84,6 +84,21 @@ button, input, textarea, select {
   padding: 0 6px;
 }
 
+.mobile-close-btn {
+  display: none;
+  margin-left: auto;
+  background: rgba(255, 255, 255, 0.1);
+  border: none;
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 6px;
+  cursor: pointer;
+}
+
+.sidebar-backdrop {
+  display: none;
+}
+
 .brand-badge {
   background: linear-gradient(135deg, #6366f1, #8b5cf6);
   color: #fff;
@@ -1861,6 +1876,114 @@ button, input, textarea, select {
   border: 1px solid var(--border-color);
 }
 
+/* Bulk Batch Actions & Card Selection */
+.bulk-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+}
+
+.bulk-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.bulk-select-all input,
+.inquiry-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bulk-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bulk-count {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.bulk-locked {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.btn-bulk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-bulk.approve {
+  background: var(--success-bg);
+  color: #047857;
+  border-color: var(--success-border);
+}
+
+.btn-bulk.send {
+  background: var(--primary-subtle);
+  color: var(--primary);
+  border-color: rgba(79, 70, 229, 0.25);
+}
+
+.btn-bulk:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.inquiry-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.inquiry-title-row > div {
+  min-width: 0;
+}
+
+.inquiry-title-row h4,
+.contact-info {
+  overflow-wrap: anywhere;
+}
+
+.inquiry-checkbox {
+  margin-top: 3px;
+}
+
+.inquiry-card.selected {
+  border-color: var(--primary);
+  background: #f8faff;
+}
+
+.main-content {
+  min-width: 0;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {
@@ -1881,6 +2004,18 @@ button, input, textarea, select {
 }
 
 @media (max-width: 768px) {
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.45);
+    z-index: 90;
+  }
+
+  .mobile-close-btn {
+    display: inline-flex;
+  }
+
   .sidebar {
     position: fixed;
     top: 0;
@@ -1900,7 +2035,7 @@ button, input, textarea, select {
   }
 
   .main-content {
-    padding: 20px 16px;
+    padding: 20px 14px;
   }
 
   .top-header {
@@ -1912,6 +2047,29 @@ button, input, textarea, select {
   .header-actions {
     width: 100%;
     flex-wrap: wrap;
+  }
+
+  .role-switcher {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .role-switcher select {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .inquiry-header,
+  .decision-actions,
+  .editor-actions,
+  .modal-footer,
+  .email-meta-row {
+    flex-wrap: wrap;
+  }
+
+  .decision-actions > button {
+    flex: 1 1 140px;
+    justify-content: center;
   }
 
   .sla-inputs {

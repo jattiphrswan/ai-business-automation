@@ -36,6 +36,25 @@ const rulesSchema = z.object({
   alwaysFlagCategories: z.array(z.enum(['billing', 'sales', 'support', 'account', 'general'])),
 });
 
+const bulkSchema = z.object({
+  ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
+  action: z.enum(['approve', 'send']),
+});
+
+const VALID_ROLES = new Set(['supervisor', 'agent', 'auditor']);
+
+// Actor Role Helper (RBAC)
+function getActor(req) {
+  const rawRole = typeof req.headers['x-actor-role'] === 'string' ? req.headers['x-actor-role'].toLowerCase() : 'supervisor';
+  const role = VALID_ROLES.has(rawRole) ? rawRole : 'auditor';
+  const defaultName =
+    role === 'supervisor' ? 'Lead Supervisor' : role === 'agent' ? 'Tier-1 Agent' : 'Compliance Auditor';
+  const name = typeof req.headers['x-actor-name'] === 'string' && req.headers['x-actor-name'].trim()
+    ? req.headers['x-actor-name'].trim().slice(0, 80)
+    : defaultName;
+  return { role, name };
+}
+
 // System & Metrics
 app.get('/api/health', (_req, res) => res.json({
   ok: true,
@@ -94,6 +113,11 @@ app.patch('/api/rules', (req, res) => {
 // Create Inquiry (Intake -> AI Analyze & Draft -> Local CRM Upsert)
 app.post('/api/inquiries', async (req, res, next) => {
   try {
+    const actor = getActor(req);
+    if (actor.role === 'auditor') {
+      return res.status(403).json({ error: 'Auditors have read-only access and cannot create inquiries.' });
+    }
+
     const parsed = inquirySchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Validation failed', issues: parsed.error.flatten() });
@@ -167,13 +191,6 @@ app.post('/api/inquiries', async (req, res, next) => {
   }
 });
 
-// Actor Role Helper (RBAC)
-function getActor(req) {
-  const role = req.headers['x-actor-role'] || 'supervisor';
-  const name = req.headers['x-actor-name'] || (role === 'supervisor' ? 'Lead Supervisor' : role === 'agent' ? 'Tier-1 Agent' : 'Compliance Auditor');
-  return { role, name };
-}
-
 // Edit Draft Before Approval
 app.patch('/api/inquiries/:id/draft', (req, res) => {
   const actor = getActor(req);
@@ -214,8 +231,8 @@ function handleDecision(req, res, decision) {
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
-  if (inquiry.status !== 'pending_approval') {
-    return res.status(409).json({ error: 'Inquiry is not pending approval' });
+  if (!['pending_approval', 'draft_ready'].includes(inquiry.status)) {
+    return res.status(409).json({ error: 'Only draft-ready or pending inquiries can be reviewed' });
   }
 
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
@@ -264,8 +281,62 @@ app.post('/api/inquiries/:id/send', (req, res) => {
   res.json(inquiry);
 });
 
+// Bulk Batch Actions (Approve or Send multiple inquiries atomically)
+app.post('/api/inquiries/bulk', (req, res) => {
+  const actor = getActor(req);
+  if (actor.role !== 'supervisor') {
+    return res.status(403).json({ error: 'Supervisor authority is required for bulk actions.' });
+  }
+
+  const parsed = bulkSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid bulk request', issues: parsed.error.flatten() });
+  }
+
+  const { ids, action } = parsed.data;
+  const targetIds = new Set(ids);
+  const store = readStore();
+  const now = new Date().toISOString();
+  const updatedIds = [];
+
+  for (const inquiry of store.inquiries) {
+    if (!targetIds.has(inquiry.id)) continue;
+
+    if (action === 'approve' && ['pending_approval', 'draft_ready'].includes(inquiry.status)) {
+      inquiry.status = 'approved';
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
+    } else if (action === 'send' && inquiry.status === 'approved') {
+      inquiry.status = 'sent';
+      inquiry.sentAt = now;
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
+    }
+  }
+
+  if (updatedIds.length > 0) {
+    logAudit(store, action === 'approve' ? 'bulk_approved' : 'bulk_sent', 'bulk-batch', {
+      count: updatedIds.length,
+      ids: updatedIds,
+      actor: actor.name,
+      role: actor.role,
+    });
+    writeStore(store);
+  }
+
+  res.json({
+    action,
+    processedCount: updatedIds.length,
+    skippedCount: ids.length - updatedIds.length,
+    updatedIds,
+  });
+});
+
 // Error handling
 app.use((err, _req, res, _next) => {
+  if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+    return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
   console.error('API Error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });
