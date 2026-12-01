@@ -4,7 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { readStore, writeStore, logAudit } from './services/store.js';
+import { readStore, writeStore, logAudit, DEFAULT_RULES } from './services/store.js';
 import { analyzeAndDraft } from './services/ai.js';
 
 const app = express();
@@ -26,6 +26,14 @@ const inquirySchema = z.object({
 
 const draftEditSchema = z.object({
   draft: z.string().trim().min(5, 'Draft must be at least 5 characters').max(10000),
+});
+
+const rulesSchema = z.object({
+  confidenceThreshold: z.number().min(0.5).max(0.99),
+  autoApproveLowRisk: z.boolean(),
+  slaHighPriorityHours: z.number().int().min(1).max(48),
+  slaNormalPriorityHours: z.number().int().min(2).max(168),
+  alwaysFlagCategories: z.array(z.enum(['billing', 'sales', 'support', 'account', 'general'])),
 });
 
 // System & Metrics
@@ -57,6 +65,31 @@ app.get('/api/approvals', (_req, res) => {
   res.json(store.inquiries.filter((item) => item.status === 'pending_approval'));
 });
 app.get('/api/audit', (_req, res) => res.json(readStore().audit));
+app.get('/api/rules', (_req, res) => res.json(readStore().rules));
+
+// Update Automation Rules & SLA Thresholds (Supervisor only)
+app.patch('/api/rules', (req, res) => {
+  const actor = getActor(req);
+  if (actor.role !== 'supervisor') {
+    return res.status(403).json({ error: 'Supervisor authority is required to change automation rules or SLA thresholds.' });
+  }
+
+  const body = req.body?.reset ? DEFAULT_RULES : req.body;
+  const parsed = rulesSchema.safeParse(body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid rule configuration', issues: parsed.error.flatten() });
+  }
+
+  const store = readStore();
+  store.rules = parsed.data;
+  logAudit(store, 'rules_updated', 'automation-rules', {
+    ...parsed.data,
+    actor: actor.name,
+    role: actor.role,
+  });
+  writeStore(store);
+  res.json(store.rules);
+});
 
 // Create Inquiry (Intake -> AI Analyze & Draft -> Local CRM Upsert)
 app.post('/api/inquiries', async (req, res, next) => {
@@ -80,9 +113,22 @@ app.post('/api/inquiries', async (req, res, next) => {
       contact.updatedAt = now;
     }
 
-    // AI Analysis & Response Drafting
+    // AI Analysis & Response Drafting + Business Rules Check
     const aiResult = await analyzeAndDraft(data.name, data.subject, data.message);
-    const status = aiResult.requiresApproval ? 'pending_approval' : 'draft_ready';
+    const rules = store.rules || DEFAULT_RULES;
+    const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
+    const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
+    const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence);
+
+    let status = 'draft_ready';
+    if (requiresApproval) {
+      status = 'pending_approval';
+    } else if (rules.autoApproveLowRisk) {
+      status = 'approved';
+    }
+
+    const slaTargetHours = aiResult.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+    const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
 
     const inquiry = {
       id: crypto.randomUUID(),
@@ -91,13 +137,15 @@ app.post('/api/inquiries', async (req, res, next) => {
       classification: {
         category: aiResult.category,
         priority: aiResult.priority,
-        requiresApproval: aiResult.requiresApproval,
+        requiresApproval,
         sentiment: aiResult.sentiment,
         confidence: aiResult.confidence,
         method: aiResult.method,
       },
       draft: aiResult.draft,
       status,
+      slaTargetHours,
+      slaDeadline,
       createdAt: now,
       updatedAt: now,
     };

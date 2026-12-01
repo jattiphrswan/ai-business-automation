@@ -151,6 +151,41 @@
   ],
   "audit": [
     {
+      "id": "ad3a8886-a103-4778-a492-89fc78fa2d74",
+      "type": "rules_updated",
+      "entityId": "automation-rules",
+      "detail": {
+        "confidenceThreshold": 0.85,
+        "autoApproveLowRisk": true,
+        "slaHighPriorityHours": 2,
+        "slaNormalPriorityHours": 24,
+        "alwaysFlagCategories": [
+          "billing"
+        ],
+        "actor": "Lead Supervisor",
+        "role": "supervisor"
+      },
+      "at": "2026-12-01T11:57:54.958Z"
+    },
+    {
+      "id": "4703e609-ff53-425d-9c72-e77f9bca6525",
+      "type": "rules_updated",
+      "entityId": "automation-rules",
+      "detail": {
+        "confidenceThreshold": 0.9,
+        "autoApproveLowRisk": true,
+        "slaHighPriorityHours": 3,
+        "slaNormalPriorityHours": 12,
+        "alwaysFlagCategories": [
+          "billing",
+          "account"
+        ],
+        "actor": "Lead Supervisor",
+        "role": "supervisor"
+      },
+      "at": "2026-12-01T11:57:54.947Z"
+    },
+    {
       "id": "1b0b5d53-73fc-4921-ae0b-220ed503e4cf",
       "type": "draft_approved",
       "entityId": "baf3d066-8f72-42d8-a5d5-3f8e118cd0b3",
@@ -266,5 +301,14 @@
       },
       "at": "2026-11-19T10:42:19.846Z"
     }
-  ]
+  ],
+  "rules": {
+    "confidenceThreshold": 0.85,
+    "autoApproveLowRisk": true,
+    "slaHighPriorityHours": 2,
+    "slaNormalPriorityHours": 24,
+    "alwaysFlagCategories": [
+      "billing"
+    ]
+  }
 }

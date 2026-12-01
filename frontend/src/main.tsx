@@ -35,6 +35,8 @@ import {
   Radio,
   UserCheck,
   Lock,
+  SlidersHorizontal,
+  Timer,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -64,9 +66,29 @@ interface Inquiry {
   classification: Classification;
   decisionReason?: string;
   isEdited?: boolean;
+  slaTargetHours?: number;
+  slaDeadline?: string;
   sentAt?: string;
   createdAt: string;
 }
+
+interface RulesConfig {
+  confidenceThreshold: number;
+  autoApproveLowRisk: boolean;
+  slaHighPriorityHours: number;
+  slaNormalPriorityHours: number;
+  alwaysFlagCategories: string[];
+}
+
+const DEFAULT_RULES: RulesConfig = {
+  confidenceThreshold: 0.85,
+  autoApproveLowRisk: true,
+  slaHighPriorityHours: 2,
+  slaNormalPriorityHours: 24,
+  alwaysFlagCategories: ['billing'],
+};
+
+const ALL_CATEGORIES = ['billing', 'sales', 'support', 'account', 'general'];
 
 interface Contact {
   id: string;
@@ -157,7 +179,10 @@ function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
-  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'contacts' | 'audit' | 'analytics'>('inquiries');
+  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'contacts' | 'audit' | 'analytics' | 'rules'>('inquiries');
+  const [rules, setRules] = useState<RulesConfig>(DEFAULT_RULES);
+  const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
+  const [savingRules, setSavingRules] = useState(false);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sendingId, setSendingId] = useState<string | null>(null);
@@ -187,11 +212,12 @@ function App() {
   async function fetchData() {
     setLoading(true);
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit] = await Promise.all([
+      const [resInquiries, resMetrics, resContacts, resAudit, resRules] = await Promise.all([
         fetch(`${API}/api/inquiries`),
         fetch(`${API}/api/dashboard`),
         fetch(`${API}/api/contacts`),
         fetch(`${API}/api/audit`),
+        fetch(`${API}/api/rules`),
       ]);
 
       if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
@@ -200,6 +226,11 @@ function App() {
       setMetrics(await resMetrics.json());
       if (resContacts.ok) setContacts(await resContacts.json());
       if (resAudit.ok) setAuditLogs(await resAudit.json());
+      if (resRules.ok) {
+        const fetchedRules: RulesConfig = await resRules.json();
+        setRules(fetchedRules);
+        setRulesDraft(fetchedRules);
+      }
       setFeedback(null);
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
@@ -404,6 +435,82 @@ function App() {
     } finally {
       setSavingDraft(false);
     }
+  }
+
+  // Rules & SLA Helpers
+  async function handleSaveRules(reset = false) {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Only Supervisors can modify automation rules or SLA thresholds.', type: 'error' });
+      return;
+    }
+    setSavingRules(true);
+    try {
+      const res = await fetch(`${API}/api/rules`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify(reset ? { reset: true } : rulesDraft),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update rules');
+      setRules(data);
+      setRulesDraft(data);
+      await fetchData();
+      setFeedback({
+        text: reset ? 'Automation rules restored to recommended defaults.' : 'Business rules and SLA targets saved.',
+        type: 'success',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingRules(false);
+    }
+  }
+
+  function toggleFlaggedCategory(category: string) {
+    setRulesDraft((prev) => {
+      const exists = prev.alwaysFlagCategories.includes(category);
+      const next = exists
+        ? prev.alwaysFlagCategories.filter((c) => c !== category)
+        : [...prev.alwaysFlagCategories, category];
+      return { ...prev, alwaysFlagCategories: next };
+    });
+  }
+
+  function getSlaStatus(item: Inquiry) {
+    if (item.status === 'sent' || item.status === 'rejected') {
+      return { label: item.status === 'sent' ? 'SLA Met' : 'Closed', state: 'met' as const };
+    }
+    const targetHours =
+      item.slaTargetHours ||
+      (item.classification.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours);
+    const createdMs = new Date(item.createdAt).getTime();
+    const deadlineMs = item.slaDeadline ? new Date(item.slaDeadline).getTime() : createdMs + targetHours * 3600 * 1000;
+    const remainingMs = deadlineMs - Date.now();
+    const totalMs = targetHours * 3600 * 1000;
+
+    if (remainingMs <= 0) {
+      const overdueHrs = Math.max(1, Math.ceil(Math.abs(remainingMs) / (3600 * 1000)));
+      return { label: `Breached ${overdueHrs}h`, state: 'breached' as const };
+    }
+    const minsLeft = Math.ceil(remainingMs / 60000);
+    const timeLabel = minsLeft < 60 ? `${minsLeft}m left` : `${Math.ceil(remainingMs / (3600 * 1000))}h left`;
+    return {
+      label: `SLA ${timeLabel}`,
+      state: remainingMs <= totalMs * 0.25 ? ('at-risk' as const) : ('on-track' as const),
+    };
+  }
+
+  function renderSlaBadge(item: Inquiry) {
+    const sla = getSlaStatus(item);
+    return (
+      <span className={`sla-pill ${sla.state}`}>
+        <Timer size={11} />
+        <span>{sla.label}</span>
+      </span>
+    );
   }
 
   // Export to CSV
@@ -631,6 +738,18 @@ function App() {
           >
             <BarChart3 size={18} />
             <span>SLA Analytics</span>
+          </button>
+
+          <button
+            className={`nav-item ${activeTab === 'rules' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('rules');
+              setSelectedContactEmail(null);
+              setMobileMenuOpen(false);
+            }}
+          >
+            <SlidersHorizontal size={18} />
+            <span>Rules &amp; SLA</span>
           </button>
 
           <button
@@ -926,6 +1045,162 @@ function App() {
               ))}
             </div>
           </section>
+        ) : activeTab === 'rules' ? (
+          /* VIEW 3.5: AUTOMATION RULES & SLA THRESHOLD MANAGER */
+          <section className="card full-width">
+            <div className="card-header space-between">
+              <div>
+                <h2>Automated Business Rules &amp; SLA Manager</h2>
+                <p>Tune AI confidence gates, automatic escalations, and response-time targets.</p>
+              </div>
+              <div className="rules-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={savingRules || currentRole !== 'supervisor'}
+                  onClick={() => void handleSaveRules(true)}
+                >
+                  <RotateCcw size={14} />
+                  <span>Reset Defaults</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary rules-save-btn"
+                  disabled={savingRules || currentRole !== 'supervisor'}
+                  onClick={() => void handleSaveRules(false)}
+                >
+                  <Save size={14} />
+                  <span>{savingRules ? 'Saving...' : 'Save Rules'}</span>
+                </button>
+              </div>
+            </div>
+
+            {currentRole !== 'supervisor' && (
+              <div className="locked-approval-badge rules-locked-note">
+                <Lock size={13} />
+                <span>View-only mode: Switch to Supervisor in the top bar to adjust thresholds.</span>
+              </div>
+            )}
+
+            <div className="rules-grid">
+              <div className="rule-card">
+                <div className="rule-card-head">
+                  <h3>AI Auto-Approval Gate</h3>
+                  <span className="rule-value-pill">
+                    {Math.round(rulesDraft.confidenceThreshold * 100)}% Min Confidence
+                  </span>
+                </div>
+                <p className="rule-desc">
+                  Any AI draft scoring below this certainty rating goes straight to the Supervisor Approval Queue.
+                </p>
+
+                <div className="slider-row">
+                  <input
+                    type="range"
+                    min={50}
+                    max={99}
+                    step={1}
+                    disabled={currentRole !== 'supervisor'}
+                    value={Math.round(rulesDraft.confidenceThreshold * 100)}
+                    onChange={(e) =>
+                      setRulesDraft({ ...rulesDraft, confidenceThreshold: Number(e.target.value) / 100 })
+                    }
+                  />
+                  <div className="slider-scale">
+                    <span>50% (Permissive)</span>
+                    <span>85% (Balanced)</span>
+                    <span>99% (Strict)</span>
+                  </div>
+                </div>
+
+                <label className="rule-toggle">
+                  <input
+                    type="checkbox"
+                    disabled={currentRole !== 'supervisor'}
+                    checked={rulesDraft.autoApproveLowRisk}
+                    onChange={(e) => setRulesDraft({ ...rulesDraft, autoApproveLowRisk: e.target.checked })}
+                  />
+                  <span>Auto-approve low-risk drafts that clear the confidence threshold</span>
+                </label>
+              </div>
+
+              <div className="rule-card">
+                <div className="rule-card-head">
+                  <h3>SLA Response Timers</h3>
+                  <span className="rule-value-pill">Live Breach Alerts</span>
+                </div>
+                <p className="rule-desc">
+                  Flag open inquiries on cards when they near or exceed their priority response window.
+                </p>
+
+                <div className="sla-inputs">
+                  <div className="form-group">
+                    <label htmlFor="sla-high">High Priority Target (hours)</label>
+                    <input
+                      id="sla-high"
+                      type="number"
+                      min={1}
+                      max={48}
+                      disabled={currentRole !== 'supervisor'}
+                      value={rulesDraft.slaHighPriorityHours}
+                      onChange={(e) =>
+                        setRulesDraft({
+                          ...rulesDraft,
+                          slaHighPriorityHours: Math.max(1, Math.min(48, Number(e.target.value) || 1)),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="sla-normal">Normal Priority Target (hours)</label>
+                    <input
+                      id="sla-normal"
+                      type="number"
+                      min={2}
+                      max={168}
+                      disabled={currentRole !== 'supervisor'}
+                      value={rulesDraft.slaNormalPriorityHours}
+                      onChange={(e) =>
+                        setRulesDraft({
+                          ...rulesDraft,
+                          slaNormalPriorityHours: Math.max(2, Math.min(168, Number(e.target.value) || 2)),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
+                  <h3>Always Escalate Categories</h3>
+                  <span className="rule-value-pill">
+                    {rulesDraft.alwaysFlagCategories.length} Selected
+                  </span>
+                </div>
+                <p className="rule-desc">
+                  Require manual human review for these topics regardless of AI confidence score.
+                </p>
+                <div className="category-toggle-chips">
+                  {ALL_CATEGORIES.map((cat) => {
+                    const active = rulesDraft.alwaysFlagCategories.includes(cat);
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        disabled={currentRole !== 'supervisor'}
+                        className={`filter-chip ${active ? 'active' : ''}`}
+                        onClick={() => toggleFlaggedCategory(cat)}
+                      >
+                        {active ? '✓ ' : '+ '}
+                        {cat.toUpperCase()}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </section>
         ) : (
           /* VIEW 4: INQUIRIES & APPROVALS (DUAL COLUMN WITH RBAC CONTROLS) */
           <div className="content-columns">
@@ -1142,6 +1417,7 @@ function App() {
                             <span className="tag engine">{item.classification.method}</span>
                           )}
                           {item.isEdited && <span className="tag edited">Human Edited</span>}
+                          {renderSlaBadge(item)}
                           <span className="time-ago">
                             {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
