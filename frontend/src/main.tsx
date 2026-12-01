@@ -37,6 +37,10 @@ import {
   Lock,
   SlidersHorizontal,
   Timer,
+  Terminal,
+  Copy,
+  KeyRound,
+  Play,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -78,6 +82,26 @@ interface RulesConfig {
   slaHighPriorityHours: number;
   slaNormalPriorityHours: number;
   alwaysFlagCategories: string[];
+}
+
+interface WebhookLog {
+  id: string;
+  at: string;
+  status: number;
+  outcome: string;
+  inquiryId?: string;
+  inquiryStatus?: string;
+  channel: string;
+  latencyMs: number;
+  payload: Record<string, unknown>;
+  error?: string;
+}
+
+interface WebhookInfo {
+  endpoint: string;
+  token: string;
+  isMasked: boolean;
+  recentLogs: WebhookLog[];
 }
 
 const DEFAULT_RULES: RulesConfig = {
@@ -179,10 +203,21 @@ function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
-  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'contacts' | 'audit' | 'analytics' | 'rules'>('inquiries');
+  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks'>('inquiries');
   const [rules, setRules] = useState<RulesConfig>(DEFAULT_RULES);
   const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
   const [savingRules, setSavingRules] = useState(false);
+
+  // Webhook Debugger state
+  const [webhookInfo, setWebhookInfo] = useState<WebhookInfo>({
+    endpoint: '/api/webhooks/incoming',
+    token: '',
+    isMasked: false,
+    recentLogs: [],
+  });
+  const [snippetMode, setSnippetMode] = useState<'curl' | 'fetch'>('curl');
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Bulk batch selection state
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -213,15 +248,17 @@ function App() {
   const [savingDraft, setSavingDraft] = useState(false);
 
   // Fetch all data
-  async function fetchData(clearFeedback = false) {
+  async function fetchData(clearFeedback = false, roleOverride?: OperatorRole) {
     setLoading(true);
+    const activeRole = roleOverride || currentRole;
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit, resRules] = await Promise.all([
+      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks] = await Promise.all([
         fetch(`${API}/api/inquiries`),
         fetch(`${API}/api/dashboard`),
         fetch(`${API}/api/contacts`),
         fetch(`${API}/api/audit`),
         fetch(`${API}/api/rules`),
+        fetch(`${API}/api/webhooks`, { headers: { 'X-Actor-Role': activeRole } }),
       ]);
 
       if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
@@ -235,6 +272,7 @@ function App() {
         setRules(fetchedRules);
         setRulesDraft(fetchedRules);
       }
+      if (resWebhooks.ok) setWebhookInfo(await resWebhooks.json());
       if (clearFeedback) setFeedback(null);
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
@@ -569,6 +607,81 @@ function App() {
     }
   }
 
+  // Webhook Helpers
+  async function copyToClipboard(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1600);
+    } catch {
+      setFeedback({ text: 'Clipboard access blocked. Please copy manually.', type: 'error' });
+    }
+  }
+
+  async function handleRotateWebhookToken() {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Only Supervisors can rotate webhook secrets.', type: 'error' });
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/webhooks/rotate`, {
+        method: 'POST',
+        headers: { 'X-Actor-Role': currentRole },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not rotate token.');
+      setWebhookInfo((prev) => ({ ...prev, token: data.token, isMasked: false }));
+      setFeedback({ text: 'New webhook secret generated. Previous token is now invalid.', type: 'success' });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleSendTestWebhook() {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Switch to Supervisor to run live token-authenticated webhook tests.', type: 'error' });
+      return;
+    }
+    setTestingWebhook(true);
+    try {
+      const samplePayload = {
+        name: 'Zapier Billing Hook',
+        email: 'billing-alerts@acme-corp.io',
+        subject: 'Webhook: Subscription invoice payment retry failed',
+        message: 'Automatic payment failed for Enterprise plan invoice #INV-9042. Customer requested billing team assistance asap.',
+        channel: 'stripe_webhook',
+      };
+      const res = await fetch(`${API}/api/webhooks/incoming`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-webhook-token': webhookInfo.token,
+        },
+        body: JSON.stringify(samplePayload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Webhook test failed.');
+      setFeedback({
+        text: `Webhook delivered (201): Inquiry ${data.inquiryId.slice(0, 8)} triaged as ${data.category}.`,
+        type: 'success',
+      });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setTestingWebhook(false);
+    }
+  }
+
+  function getWebhookSnippet() {
+    const tokenText = webhookInfo.isMasked ? 'YOUR_SUPERVISOR_TOKEN' : webhookInfo.token;
+    if (snippetMode === 'curl') {
+      return `curl -X POST "${API}${webhookInfo.endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-webhook-token: ${tokenText}" \\\n  -d '{"name":"Ada Lovelace","email":"ada@analytical.io","subject":"Billing invoice question","message":"Please verify our March enterprise invoice total.","channel":"email"}'`;
+    }
+    return `await fetch("${API}${webhookInfo.endpoint}", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "x-webhook-token": "${tokenText}"\n  },\n  body: JSON.stringify({\n    name: "Ada Lovelace",\n    email: "ada@analytical.io",\n    subject: "Billing invoice question",\n    message: "Please verify our March enterprise invoice total.",\n    channel: "email"\n  })\n});`;
+  }
+
   // Export to CSV
   function handleExportCSV() {
     if (currentRole === 'agent') {
@@ -825,6 +938,21 @@ function App() {
           </button>
 
           <button
+            className={`nav-item ${activeTab === 'webhooks' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('webhooks');
+              setSelectedContactEmail(null);
+              setMobileMenuOpen(false);
+            }}
+          >
+            <Terminal size={18} />
+            <span>Webhooks</span>
+            {webhookInfo.recentLogs.length > 0 && (
+              <span className="badge">{webhookInfo.recentLogs.length}</span>
+            )}
+          </button>
+
+          <button
             className={`nav-item ${activeTab === 'audit' ? 'active' : ''}`}
             onClick={() => {
               setActiveTab('audit');
@@ -870,6 +998,7 @@ function App() {
                 onChange={(e) => {
                   const newRole = e.target.value as OperatorRole;
                   setCurrentRole(newRole);
+                  void fetchData(false, newRole);
                   setFeedback({
                     text: `Switched active role to: ${newRole.toUpperCase()} (Permissions updated live)`,
                     type: 'success',
@@ -1271,6 +1400,149 @@ function App() {
                   })}
                 </div>
               </div>
+            </div>
+          </section>
+        ) : activeTab === 'webhooks' ? (
+          /* VIEW 3.6: INBOUND WEBHOOK ENDPOINT & LIVE PAYLOAD DEBUGGER */
+          <section className="card full-width">
+            <div className="card-header space-between">
+              <div>
+                <h2>Inbound Webhook &amp; Live Payload Debugger</h2>
+                <p>Connect Zapier, Make, Stripe, or custom backends directly into the FlowPilot triage pipeline.</p>
+              </div>
+              <div className="rules-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={currentRole !== 'supervisor'}
+                  onClick={() => void handleRotateWebhookToken()}
+                >
+                  <KeyRound size={14} />
+                  <span>Rotate Token</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary rules-save-btn"
+                  disabled={testingWebhook || currentRole !== 'supervisor'}
+                  onClick={() => void handleSendTestWebhook()}
+                >
+                  <Play size={14} />
+                  <span>{testingWebhook ? 'Sending...' : 'Send Test Webhook'}</span>
+                </button>
+              </div>
+            </div>
+
+            {currentRole !== 'supervisor' && (
+              <div className="locked-approval-badge rules-locked-note">
+                <Lock size={13} />
+                <span>Secret token masked: Switch to Supervisor to reveal token, rotate keys, or send live webhook tests.</span>
+              </div>
+            )}
+
+            <div className="webhook-grid">
+              <div className="rule-card">
+                <div className="rule-card-head">
+                  <h3>Endpoint &amp; Authentication</h3>
+                  <span className="rule-value-pill">POST JSON</span>
+                </div>
+
+                <div className="webhook-kv">
+                  <span className="webhook-k-label">Endpoint URL</span>
+                  <div className="webhook-k-box">
+                    <code>{`${API}${webhookInfo.endpoint}`}</code>
+                    <button
+                      type="button"
+                      className="chip"
+                      onClick={() => void copyToClipboard('url', `${API}${webhookInfo.endpoint}`)}
+                    >
+                      <Copy size={12} /> {copiedKey === 'url' ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="webhook-kv">
+                  <span className="webhook-k-label">Header: x-webhook-token</span>
+                  <div className="webhook-k-box">
+                    <code>{webhookInfo.token || 'Loading...'}</code>
+                    {!webhookInfo.isMasked && (
+                      <button
+                        type="button"
+                        className="chip"
+                        onClick={() => void copyToClipboard('token', webhookInfo.token)}
+                      >
+                        <Copy size={12} /> {copiedKey === 'token' ? 'Copied' : 'Copy'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="rule-card">
+                <div className="rule-card-head">
+                  <h3>Quick Integration Snippet</h3>
+                  <div className="chip-group">
+                    <button
+                      type="button"
+                      className={`chip ${snippetMode === 'curl' ? 'active' : ''}`}
+                      onClick={() => setSnippetMode('curl')}
+                    >
+                      cURL
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${snippetMode === 'fetch' ? 'active' : ''}`}
+                      onClick={() => setSnippetMode('fetch')}
+                    >
+                      JS Fetch
+                    </button>
+                  </div>
+                </div>
+
+                <div className="snippet-wrap">
+                  <pre className="code-snippet">{getWebhookSnippet()}</pre>
+                  <button
+                    type="button"
+                    className="chip snippet-copy-btn"
+                    onClick={() => void copyToClipboard('snippet', getWebhookSnippet())}
+                  >
+                    <Copy size={12} /> {copiedKey === 'snippet' ? 'Copied!' : 'Copy Snippet'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="webhook-logs-section">
+              <div className="rule-card-head">
+                <h3>Recent Webhook Deliveries ({webhookInfo.recentLogs.length})</h3>
+                <span className="time-ago">Newest first · Last 25 events retained</span>
+              </div>
+
+              {webhookInfo.recentLogs.length === 0 ? (
+                <div className="empty-state">
+                  <Terminal size={32} />
+                  <p>No webhook deliveries recorded yet. Click "Send Test Webhook" to capture a live payload.</p>
+                </div>
+              ) : (
+                <div className="webhook-log-list">
+                  {webhookInfo.recentLogs.map((log) => (
+                    <div className="webhook-log-item" key={log.id}>
+                      <div className="webhook-log-top">
+                        <div className="webhook-log-badges">
+                          <span className={`http-badge ${log.status < 300 ? 'ok' : 'err'}`}>
+                            HTTP {log.status}
+                          </span>
+                          <span className="tag category">{log.channel}</span>
+                          <span className="tag engine">{log.latencyMs}ms</span>
+                          <span className="time-ago">{log.outcome.replace('_', ' ')}</span>
+                        </div>
+                        <span className="audit-time">{new Date(log.at).toLocaleString()}</span>
+                      </div>
+                      {log.error && <p className="webhook-log-error">{log.error}</p>}
+                      <pre className="webhook-payload-pre">{JSON.stringify(log.payload, null, 2)}</pre>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </section>
         ) : (

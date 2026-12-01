@@ -4,7 +4,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { readStore, writeStore, logAudit, DEFAULT_RULES } from './services/store.js';
+import { readStore, writeStore, logAudit, recordWebhookLog, DEFAULT_RULES } from './services/store.js';
 import { analyzeAndDraft } from './services/ai.js';
 
 const app = express();
@@ -110,6 +110,69 @@ app.patch('/api/rules', (req, res) => {
   res.json(store.rules);
 });
 
+// Shared Inquiry Intake Pipeline (UI + Webhooks)
+async function ingestInquiry(store, data, source = 'ui') {
+  const now = new Date().toISOString();
+
+  let contact = store.contacts.find((c) => c.email.toLowerCase() === data.email.toLowerCase());
+  if (!contact) {
+    contact = { id: crypto.randomUUID(), name: data.name, email: data.email, createdAt: now, updatedAt: now };
+    store.contacts.unshift(contact);
+  } else {
+    contact.name = data.name;
+    contact.updatedAt = now;
+  }
+
+  const aiResult = await analyzeAndDraft(data.name, data.subject, data.message);
+  const rules = store.rules || DEFAULT_RULES;
+  const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
+  const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
+  const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence);
+
+  let status = 'draft_ready';
+  if (requiresApproval) {
+    status = 'pending_approval';
+  } else if (rules.autoApproveLowRisk) {
+    status = 'approved';
+  }
+
+  const slaTargetHours = aiResult.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
+
+  const inquiry = {
+    id: crypto.randomUUID(),
+    ...data,
+    contactId: contact.id,
+    classification: {
+      category: aiResult.category,
+      priority: aiResult.priority,
+      requiresApproval,
+      sentiment: aiResult.sentiment,
+      confidence: aiResult.confidence,
+      method: aiResult.method,
+    },
+    draft: aiResult.draft,
+    status,
+    slaTargetHours,
+    slaDeadline,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  store.inquiries.unshift(inquiry);
+
+  logAudit(store, 'inquiry_created', inquiry.id, {
+    category: aiResult.category,
+    priority: aiResult.priority,
+    channel: inquiry.channel,
+    method: aiResult.method,
+    status: inquiry.status,
+    source,
+  });
+
+  return inquiry;
+}
+
 // Create Inquiry (Intake -> AI Analyze & Draft -> Local CRM Upsert)
 app.post('/api/inquiries', async (req, res, next) => {
   try {
@@ -124,66 +187,7 @@ app.post('/api/inquiries', async (req, res, next) => {
     }
 
     const store = readStore();
-    const data = parsed.data;
-    const now = new Date().toISOString();
-
-    // Upsert CRM contact
-    let contact = store.contacts.find((c) => c.email.toLowerCase() === data.email.toLowerCase());
-    if (!contact) {
-      contact = { id: crypto.randomUUID(), name: data.name, email: data.email, createdAt: now, updatedAt: now };
-      store.contacts.unshift(contact);
-    } else {
-      contact.name = data.name;
-      contact.updatedAt = now;
-    }
-
-    // AI Analysis & Response Drafting + Business Rules Check
-    const aiResult = await analyzeAndDraft(data.name, data.subject, data.message);
-    const rules = store.rules || DEFAULT_RULES;
-    const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
-    const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
-    const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence);
-
-    let status = 'draft_ready';
-    if (requiresApproval) {
-      status = 'pending_approval';
-    } else if (rules.autoApproveLowRisk) {
-      status = 'approved';
-    }
-
-    const slaTargetHours = aiResult.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
-    const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
-
-    const inquiry = {
-      id: crypto.randomUUID(),
-      ...data,
-      contactId: contact.id,
-      classification: {
-        category: aiResult.category,
-        priority: aiResult.priority,
-        requiresApproval,
-        sentiment: aiResult.sentiment,
-        confidence: aiResult.confidence,
-        method: aiResult.method,
-      },
-      draft: aiResult.draft,
-      status,
-      slaTargetHours,
-      slaDeadline,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    store.inquiries.unshift(inquiry);
-
-    logAudit(store, 'inquiry_created', inquiry.id, {
-      category: aiResult.category,
-      priority: aiResult.priority,
-      channel: inquiry.channel,
-      method: aiResult.method,
-      status: inquiry.status,
-    });
-
+    const inquiry = await ingestInquiry(store, parsed.data, 'ui');
     writeStore(store);
     res.status(201).json(inquiry);
   } catch (err) {
@@ -330,6 +334,111 @@ app.post('/api/inquiries/bulk', (req, res) => {
     skippedCount: ids.length - updatedIds.length,
     updatedIds,
   });
+});
+
+// Webhook Config & Live Payload Debugger
+function maskToken(token) {
+  if (!token || token.length < 10) return '••••••••';
+  return `${token.slice(0, 8)}••••••••${token.slice(-4)}`;
+}
+
+function isValidWebhookToken(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string') return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+app.get('/api/webhooks', (req, res) => {
+  const actor = getActor(req);
+  const store = readStore();
+  res.json({
+    endpoint: '/api/webhooks/incoming',
+    token: actor.role === 'supervisor' ? store.webhookSecret : maskToken(store.webhookSecret),
+    isMasked: actor.role !== 'supervisor',
+    recentLogs: store.webhookLogs,
+  });
+});
+
+app.post('/api/webhooks/rotate', (req, res) => {
+  const actor = getActor(req);
+  if (actor.role !== 'supervisor') {
+    return res.status(403).json({ error: 'Supervisor authority is required to rotate webhook tokens.' });
+  }
+  const store = readStore();
+  store.webhookSecret = `fp_wh_${crypto.randomBytes(12).toString('hex')}`;
+  logAudit(store, 'webhook_token_rotated', 'webhook-config', { actor: actor.name, role: actor.role });
+  writeStore(store);
+  res.json({ token: store.webhookSecret });
+});
+
+app.post('/api/webhooks/incoming', async (req, res, next) => {
+  const startedAt = Date.now();
+  try {
+    const store = readStore();
+    const bearer = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : '';
+    const token = typeof req.headers['x-webhook-token'] === 'string' ? req.headers['x-webhook-token'].trim() : bearer;
+
+    if (!isValidWebhookToken(token, store.webhookSecret)) {
+      recordWebhookLog(store, {
+        status: 401,
+        outcome: 'unauthorized',
+        channel: req.body?.channel || 'unknown',
+        latencyMs: Date.now() - startedAt,
+        payload: req.body || {},
+        error: 'Invalid or missing x-webhook-token header',
+      });
+      writeStore(store);
+      return res.status(401).json({ error: 'Invalid or missing webhook token' });
+    }
+
+    const raw = req.body || {};
+    const normalized = {
+      name: raw.name || raw.senderName || 'External Webhook Contact',
+      email: raw.email || raw.from || '',
+      subject: raw.subject || raw.topic || 'Inbound Webhook Event',
+      message: raw.message || raw.body || raw.text || '',
+      channel: ['web_form', 'email', 'whatsapp', 'stripe_webhook'].includes(raw.channel) ? raw.channel : 'stripe_webhook',
+    };
+
+    const parsed = inquirySchema.safeParse(normalized);
+    if (!parsed.success) {
+      recordWebhookLog(store, {
+        status: 400,
+        outcome: 'validation_failed',
+        channel: normalized.channel,
+        latencyMs: Date.now() - startedAt,
+        payload: raw,
+        error: 'Payload failed inquiry validation',
+      });
+      writeStore(store);
+      return res.status(400).json({ error: 'Webhook payload validation failed', issues: parsed.error.flatten() });
+    }
+
+    const inquiry = await ingestInquiry(store, parsed.data, 'webhook');
+    recordWebhookLog(store, {
+      status: 201,
+      outcome: 'ingested',
+      inquiryId: inquiry.id,
+      inquiryStatus: inquiry.status,
+      channel: inquiry.channel,
+      latencyMs: Date.now() - startedAt,
+      payload: raw,
+    });
+    writeStore(store);
+
+    res.status(201).json({
+      ok: true,
+      inquiryId: inquiry.id,
+      status: inquiry.status,
+      category: inquiry.classification.category,
+      slaTargetHours: inquiry.slaTargetHours,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Error handling

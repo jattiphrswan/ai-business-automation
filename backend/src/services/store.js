@@ -12,9 +12,18 @@ export const DEFAULT_RULES = {
   alwaysFlagCategories: ['billing'],
 };
 
+export const DEFAULT_WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'fp_wh_dev_2026_flowpilot';
+
 export function readStore() {
   if (!fs.existsSync(file)) {
-    return { inquiries: [], contacts: [], audit: [], rules: { ...DEFAULT_RULES } };
+    return {
+      inquiries: [],
+      contacts: [],
+      audit: [],
+      rules: { ...DEFAULT_RULES },
+      webhookSecret: DEFAULT_WEBHOOK_SECRET,
+      webhookLogs: [],
+    };
   }
   const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   return {
@@ -22,6 +31,8 @@ export function readStore() {
     contacts: parsed.contacts || [],
     audit: parsed.audit || [],
     rules: { ...DEFAULT_RULES, ...(parsed.rules || {}) },
+    webhookSecret: parsed.webhookSecret || DEFAULT_WEBHOOK_SECRET,
+    webhookLogs: parsed.webhookLogs || [],
   };
 }
 export function writeStore(store) {
@@ -32,4 +43,14 @@ export function writeStore(store) {
 }
 export function logAudit(store, type, entityId, detail) {
   store.audit.unshift({ id: crypto.randomUUID(), type, entityId, detail, at: new Date().toISOString() });
+}
+export function recordWebhookLog(store, entry) {
+  store.webhookLogs.unshift({
+    id: crypto.randomUUID(),
+    at: new Date().toISOString(),
+    ...entry,
+  });
+  if (store.webhookLogs.length > 25) {
+    store.webhookLogs = store.webhookLogs.slice(0, 25);
+  }
 }

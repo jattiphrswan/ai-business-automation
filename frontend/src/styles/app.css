@@ -1984,6 +1984,153 @@ button, input, textarea, select {
   min-width: 0;
 }
 
+/* Webhook Endpoint & Payload Debugger */
+.webhook-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 18px;
+  margin-bottom: 22px;
+}
+
+.webhook-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.webhook-k-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.webhook-k-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.webhook-k-box code {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.webhook-k-box .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.snippet-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.code-snippet {
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  padding: 12px;
+  border-radius: 10px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.snippet-copy-btn {
+  align-self: flex-end;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.webhook-logs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.webhook-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.webhook-log-item {
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: #ffffff;
+}
+
+.webhook-log-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.webhook-log-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.http-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.http-badge.ok {
+  background: var(--success-bg);
+  color: #047857;
+  border: 1px solid var(--success-border);
+}
+
+.http-badge.err {
+  background: var(--danger-bg);
+  color: #b91c1c;
+  border: 1px solid var(--danger-border);
+}
+
+.webhook-log-error {
+  font-size: 0.8rem;
+  color: #b91c1c;
+  margin-bottom: 6px;
+}
+
+.webhook-payload-pre {
+  background: #f8fafc;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 10px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-main);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {
@@ -1998,7 +2145,8 @@ button, input, textarea, select {
   .analytics-charts-grid {
     grid-template-columns: 1fr;
   }
-  .rules-grid {
+  .rules-grid,
+  .webhook-grid {
     grid-template-columns: 1fr;
   }
 }
