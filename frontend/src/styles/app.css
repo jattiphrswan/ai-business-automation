@@ -2293,6 +2293,23 @@ button, input, textarea, select {
   cursor: not-allowed;
 }
 
+.routing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.bulk-assign-select {
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--text-main);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 5px 9px;
+  cursor: pointer;
+}
+
 .webhook-log-error {
   font-size: 0.8rem;
   color: #b91c1c;

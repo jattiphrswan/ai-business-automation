@@ -228,4 +228,23 @@ describe('FlowPilot Backend Integration Suite', () => {
     });
     assert.equal(auditorNote.status, 403);
   });
+
+  it('auto-routes new inquiries by category and supports bulk assignment', async () => {
+    const billing = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'Auto Route Customer', email: 'route@test.io', subject: 'Invoice copy please', message: 'Can you send me the March billing invoice copy?',
+    });
+    assert.equal(billing.status, 201);
+    assert.equal(billing.data.classification.category, 'billing');
+    assert.equal(billing.data.assignee, 'Sarah Chen (Billing)');
+
+    const bulkAssign = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+      ids: [billing.data.id], action: 'assign', assignee: 'Marcus Vance (Tech Ops)',
+    });
+    assert.equal(bulkAssign.status, 200);
+    assert.equal(bulkAssign.data.processedCount, 1);
+
+    const list = await api('/api/inquiries');
+    const updated = list.data.find((x) => x.id === billing.data.id);
+    assert.equal(updated.assignee, 'Marcus Vance (Tech Ops)');
+  });
 });

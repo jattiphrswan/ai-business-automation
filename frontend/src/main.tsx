@@ -106,6 +106,8 @@ interface RulesConfig {
   slaHighPriorityHours: number;
   slaNormalPriorityHours: number;
   alwaysFlagCategories: string[];
+  autoRouteByCategory: boolean;
+  categoryRoutes: Record<string, string>;
 }
 
 interface WebhookLog {
@@ -153,6 +155,14 @@ const DEFAULT_RULES: RulesConfig = {
   slaHighPriorityHours: 2,
   slaNormalPriorityHours: 24,
   alwaysFlagCategories: ['billing'],
+  autoRouteByCategory: true,
+  categoryRoutes: {
+    billing: 'Sarah Chen (Billing)',
+    support: 'Marcus Vance (Tech Ops)',
+    sales: 'Lead Supervisor',
+    account: 'Priya Patel (Support)',
+    general: '',
+  },
 };
 
 const ALL_CATEGORIES = ['billing', 'sales', 'support', 'account', 'general'];
@@ -754,7 +764,7 @@ function App() {
     }
   }
 
-  async function handleBulkAction(action: 'approve' | 'send') {
+  async function handleBulkAction(action: 'approve' | 'send' | 'assign', assignee?: string) {
     if (currentRole !== 'supervisor') {
       setFeedback({ text: 'Supervisor authority is required for bulk actions.', type: 'error' });
       return;
@@ -769,12 +779,12 @@ function App() {
           'Content-Type': 'application/json',
           'X-Actor-Role': currentRole,
         },
-        body: JSON.stringify({ ids: selectedIds, action }),
+        body: JSON.stringify({ ids: selectedIds, action, ...(assignee !== undefined ? { assignee } : {}) }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Bulk operation failed.');
 
-      const verb = action === 'approve' ? 'approved' : 'dispatched';
+      const verb = action === 'approve' ? 'approved' : action === 'send' ? 'dispatched' : assignee ? `assigned to ${assignee}` : 'unassigned';
       setFeedback({
         text:
           data.processedCount > 0
@@ -1654,6 +1664,53 @@ function App() {
 
               <div className="rule-card full-span">
                 <div className="rule-card-head">
+                  <h3>Auto-Routing Rules by Category</h3>
+                  <label className="rule-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={currentRole !== 'supervisor'}
+                      checked={rulesDraft.autoRouteByCategory}
+                      onChange={(e) => setRulesDraft({ ...rulesDraft, autoRouteByCategory: e.target.checked })}
+                    />
+                    <span>Enable auto-assignment on intake</span>
+                  </label>
+                </div>
+                <p className="rule-desc">
+                  Automatically assign incoming tickets to a team specialist based on AI-detected category.
+                </p>
+
+                <div className="routing-grid">
+                  {ALL_CATEGORIES.map((cat) => (
+                    <div className="form-group" key={cat}>
+                      <label htmlFor={`route-${cat}`}>{cat.toUpperCase()}</label>
+                      <select
+                        id={`route-${cat}`}
+                        disabled={currentRole !== 'supervisor' || !rulesDraft.autoRouteByCategory}
+                        value={rulesDraft.categoryRoutes?.[cat] || ''}
+                        onChange={(e) =>
+                          setRulesDraft({
+                            ...rulesDraft,
+                            categoryRoutes: {
+                              ...(rulesDraft.categoryRoutes || {}),
+                              [cat]: e.target.value,
+                            },
+                          })
+                        }
+                      >
+                        <option value="">Unassigned</option>
+                        {TEAM_OPERATORS.map((op) => (
+                          <option key={op} value={op}>
+                            {op}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
                   <div className="draft-title">
                     <BellRing size={15} />
                     <h3>Outbound Team Alerts (Slack / Discord / Webhook)</h3>
@@ -2118,6 +2175,28 @@ function App() {
                               <Mail size={13} />
                               <span>Dispatch Selected</span>
                             </button>
+                            <select
+                              className="bulk-assign-select"
+                              aria-label="Bulk assign selected tickets"
+                              disabled={bulkLoading}
+                              value=""
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === '__clear__') {
+                                  void handleBulkAction('assign', '');
+                                } else if (val) {
+                                  void handleBulkAction('assign', val);
+                                }
+                              }}
+                            >
+                              <option value="">Assign Owner...</option>
+                              <option value="__clear__">Unassigned</option>
+                              {TEAM_OPERATORS.map((op) => (
+                                <option key={op} value={op}>
+                                  {op}
+                                </option>
+                              ))}
+                            </select>
                           </>
                         ) : (
                           <span className="bulk-locked">Supervisor role needed for batch actions</span>

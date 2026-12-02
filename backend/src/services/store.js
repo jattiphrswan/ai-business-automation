@@ -17,6 +17,14 @@ export const DEFAULT_RULES = {
   slaHighPriorityHours: 2,
   slaNormalPriorityHours: 24,
   alwaysFlagCategories: ['billing'],
+  autoRouteByCategory: true,
+  categoryRoutes: {
+    billing: 'Sarah Chen (Billing)',
+    support: 'Marcus Vance (Tech Ops)',
+    sales: 'Lead Supervisor',
+    account: 'Priya Patel (Support)',
+    general: '',
+  },
 };
 
 export const DEFAULT_WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'fp_wh_dev_2026_flowpilot';
@@ -85,6 +93,14 @@ const TABLE_SCHEMA_SQL = `
   );
 `;
 
+function mergeRules(rawRules) {
+  const parsed = typeof rawRules === 'string' ? JSON.parse(rawRules) : rawRules || {};
+  return {
+    ...DEFAULT_RULES,
+    ...parsed,
+    categoryRoutes: { ...DEFAULT_RULES.categoryRoutes, ...(parsed.categoryRoutes || {}) },
+  };
+}
 function loadSeedData() {
   if (!fs.existsSync(jsonSeedPath)) return null;
   const raw = JSON.parse(fs.readFileSync(jsonSeedPath, 'utf8'));
@@ -92,7 +108,7 @@ function loadSeedData() {
     inquiries: raw.inquiries || [],
     contacts: raw.contacts || [],
     audit: raw.audit || [],
-    rules: { ...DEFAULT_RULES, ...(raw.rules || {}) },
+    rules: mergeRules(raw.rules),
     webhookSecret: process.env.WEBHOOK_SECRET || raw.webhookSecret || DEFAULT_WEBHOOK_SECRET,
     webhookLogs: raw.webhookLogs || [],
   };
@@ -148,7 +164,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
       payload: JSON.parse(row.payload_json),
       ...(row.error ? { error: row.error } : {}),
     })),
-    rules: { ...DEFAULT_RULES, ...(rulesJson ? JSON.parse(rulesJson) : {}) },
+    rules: mergeRules(rulesJson),
     webhookSecret: secretJson ? JSON.parse(secretJson) : DEFAULT_WEBHOOK_SECRET,
     alerts: { ...DEFAULT_ALERTS, ...(alertsJson ? JSON.parse(alertsJson) : {}) },
   };

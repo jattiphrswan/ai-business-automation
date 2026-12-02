@@ -87,11 +87,17 @@ const rulesSchema = z.object({
   slaHighPriorityHours: z.number().int().min(1).max(48),
   slaNormalPriorityHours: z.number().int().min(2).max(168),
   alwaysFlagCategories: z.array(z.enum(['billing', 'sales', 'support', 'account', 'general'])),
+  autoRouteByCategory: z.boolean().default(true),
+  categoryRoutes: z.record(
+    z.enum(['billing', 'sales', 'support', 'account', 'general']),
+    z.string().trim().max(80)
+  ).default(DEFAULT_RULES.categoryRoutes),
 });
 
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
-  action: z.enum(['approve', 'send']),
+  action: z.enum(['approve', 'send', 'assign']),
+  assignee: z.string().trim().max(80).optional(),
 });
 
 const VALID_ROLES = new Set(['supervisor', 'agent', 'auditor']);
@@ -276,6 +282,7 @@ async function ingestInquiry(store, data, source = 'ui') {
 
   const slaTargetHours = aiResult.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
   const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
+  const autoAssignee = rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '';
 
   const inquiry = {
     id: crypto.randomUUID(),
@@ -291,6 +298,7 @@ async function ingestInquiry(store, data, source = 'ui') {
     },
     draft: aiResult.draft,
     status,
+    ...(autoAssignee ? { assignee: autoAssignee } : {}),
     notes: [],
     slaTargetHours,
     slaDeadline,
@@ -306,6 +314,7 @@ async function ingestInquiry(store, data, source = 'ui') {
     channel: inquiry.channel,
     method: aiResult.method,
     status: inquiry.status,
+    ...(autoAssignee ? { autoAssignee } : {}),
     source,
   });
 
@@ -563,7 +572,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid bulk request', issues: parsed.error.flatten() });
   }
 
-  const { ids, action } = parsed.data;
+  const { ids, action, assignee = '' } = parsed.data;
   const targetIds = new Set(ids);
   const store = await readStore();
   const now = new Date().toISOString();
@@ -579,13 +588,24 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     } else if (action === 'send' && inquiry.status === 'approved') {
       await dispatchInquiry(inquiry, now, store);
       updatedIds.push(inquiry.id);
+    } else if (action === 'assign') {
+      if (assignee) {
+        inquiry.assignee = assignee;
+      } else {
+        delete inquiry.assignee;
+      }
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
     }
   }
 
   if (updatedIds.length > 0) {
-    logAudit(store, action === 'approve' ? 'bulk_approved' : 'bulk_sent', 'bulk-batch', {
+    const auditEvent =
+      action === 'approve' ? 'bulk_approved' : action === 'send' ? 'bulk_sent' : 'bulk_assigned';
+    logAudit(store, auditEvent, 'bulk-batch', {
       count: updatedIds.length,
       ids: updatedIds,
+      ...(action === 'assign' ? { assignee: assignee || 'unassigned' } : {}),
       actor: actor.name,
       role: actor.role,
     });
