@@ -2205,6 +2205,7 @@ button, input, textarea, select {
 .assign-control {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 0.76rem;
   font-weight: 700;

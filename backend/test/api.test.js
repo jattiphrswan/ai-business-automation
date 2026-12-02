@@ -247,4 +247,36 @@ describe('FlowPilot Backend Integration Suite', () => {
     const updated = list.data.find((x) => x.id === billing.data.id);
     assert.equal(updated.assignee, 'Marcus Vance (Tech Ops)');
   });
+
+  it('archives and restores tickets singly and in bulk while updating metrics', async () => {
+    const created = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'Archive Tester', email: 'arch@test.io', subject: 'Completed question', message: 'Thanks for resolving this question quickly.',
+    });
+    assert.equal(created.status, 201);
+
+    const beforeDash = await api('/api/dashboard');
+    const auditorArchive = await api(`/api/inquiries/${created.data.id}/archive`, 'PATCH', { 'x-actor-role': 'auditor' }, {
+      archived: true,
+    });
+    assert.equal(auditorArchive.status, 403);
+
+    const archived = await api(`/api/inquiries/${created.data.id}/archive`, 'PATCH', { 'x-actor-role': 'agent' }, {
+      archived: true,
+    });
+    assert.equal(archived.status, 200);
+    assert.ok(archived.data.archivedAt);
+
+    const afterArchDash = await api('/api/dashboard');
+    assert.equal(afterArchDash.data.total, beforeDash.data.total - 1);
+    assert.equal(afterArchDash.data.archived, beforeDash.data.archived + 1);
+
+    const restored = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+      ids: [created.data.id], action: 'restore',
+    });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.data.processedCount, 1);
+
+    const afterRestoreDash = await api('/api/dashboard');
+    assert.equal(afterRestoreDash.data.total, beforeDash.data.total);
+  });
 });

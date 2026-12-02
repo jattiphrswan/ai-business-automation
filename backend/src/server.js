@@ -96,7 +96,7 @@ const rulesSchema = z.object({
 
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
-  action: z.enum(['approve', 'send', 'assign']),
+  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore']),
   assignee: z.string().trim().max(80).optional(),
 });
 
@@ -127,14 +127,16 @@ app.get('/api/health', wrap(async (_req, res) => {
 
 app.get('/api/dashboard', wrap(async (_req, res) => {
   const store = await readStore();
-  const pending = store.inquiries.filter((item) => item.status === 'pending_approval').length;
-  const approved = store.inquiries.filter((item) => item.status === 'approved').length;
-  const sent = store.inquiries.filter((item) => item.status === 'sent').length;
+  const active = store.inquiries.filter((item) => !item.archivedAt);
+  const pending = active.filter((item) => item.status === 'pending_approval').length;
+  const approved = active.filter((item) => item.status === 'approved').length;
+  const sent = active.filter((item) => item.status === 'sent').length;
   res.json({
-    total: store.inquiries.length,
+    total: active.length,
     pending,
     approved,
     sent,
+    archived: store.inquiries.length - active.length,
     contacts: store.contacts.length,
   });
 }));
@@ -144,7 +146,7 @@ app.get('/api/inquiries', wrap(async (_req, res) => res.json((await readStore())
 app.get('/api/contacts', wrap(async (_req, res) => res.json((await readStore()).contacts)));
 app.get('/api/approvals', wrap(async (_req, res) => {
   const store = await readStore();
-  res.json(store.inquiries.filter((item) => item.status === 'pending_approval'));
+  res.json(store.inquiries.filter((item) => !item.archivedAt && item.status === 'pending_approval'));
 }));
 app.get('/api/audit', wrap(async (_req, res) => res.json((await readStore()).audit)));
 app.get('/api/rules', wrap(async (_req, res) => res.json((await readStore()).rules)));
@@ -486,6 +488,35 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
   res.status(201).json(inquiry);
 }));
 
+// Archive or Restore Ticket
+app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot archive tickets.' });
+  }
+
+  const store = await readStore();
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+
+  const shouldArchive = req.body?.archived !== false;
+  const now = new Date().toISOString();
+  if (shouldArchive) {
+    inquiry.archivedAt = now;
+  } else {
+    delete inquiry.archivedAt;
+  }
+  inquiry.updatedAt = now;
+
+  logAudit(store, shouldArchive ? 'ticket_archived' : 'ticket_restored', inquiry.id, {
+    actor: actor.name,
+    role: actor.role,
+  });
+
+  await writeStore(store);
+  res.json(inquiry);
+}));
+
 // Human Decisions (Approve / Reject)
 async function handleDecision(req, res, decision) {
   const actor = getActor(req);
@@ -596,13 +627,26 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       }
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
+    } else if (action === 'archive' && !inquiry.archivedAt) {
+      inquiry.archivedAt = now;
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
+    } else if (action === 'restore' && inquiry.archivedAt) {
+      delete inquiry.archivedAt;
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
     }
   }
 
   if (updatedIds.length > 0) {
-    const auditEvent =
-      action === 'approve' ? 'bulk_approved' : action === 'send' ? 'bulk_sent' : 'bulk_assigned';
-    logAudit(store, auditEvent, 'bulk-batch', {
+    const auditMap = {
+      approve: 'bulk_approved',
+      send: 'bulk_sent',
+      assign: 'bulk_assigned',
+      archive: 'bulk_archived',
+      restore: 'bulk_restored',
+    };
+    logAudit(store, auditMap[action], 'bulk-batch', {
       count: updatedIds.length,
       ids: updatedIds,
       ...(action === 'assign' ? { assignee: assignee || 'unassigned' } : {}),

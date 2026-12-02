@@ -45,6 +45,8 @@ import {
   BellRing,
   StickyNote,
   UserPlus,
+  Archive,
+  ArchiveRestore,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -88,6 +90,7 @@ interface Inquiry {
   notes?: InternalNote[];
   slaTargetHours?: number;
   slaDeadline?: string;
+  archivedAt?: string;
   sentAt?: string;
   createdAt: string;
 }
@@ -188,6 +191,7 @@ interface Metrics {
   pending: number;
   approved: number;
   sent: number;
+  archived?: number;
   contacts: number;
 }
 
@@ -256,7 +260,7 @@ function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
-  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks'>('inquiries');
+  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'archived' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks'>('inquiries');
   const [rules, setRules] = useState<RulesConfig>(DEFAULT_RULES);
   const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
   const [savingRules, setSavingRules] = useState(false);
@@ -764,7 +768,7 @@ function App() {
     }
   }
 
-  async function handleBulkAction(action: 'approve' | 'send' | 'assign', assignee?: string) {
+  async function handleBulkAction(action: 'approve' | 'send' | 'assign' | 'archive' | 'restore', assignee?: string) {
     if (currentRole !== 'supervisor') {
       setFeedback({ text: 'Supervisor authority is required for bulk actions.', type: 'error' });
       return;
@@ -784,7 +788,14 @@ function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Bulk operation failed.');
 
-      const verb = action === 'approve' ? 'approved' : action === 'send' ? 'dispatched' : assignee ? `assigned to ${assignee}` : 'unassigned';
+      const verbMap: Record<string, string> = {
+        approve: 'approved',
+        send: 'dispatched',
+        assign: assignee ? `assigned to ${assignee}` : 'unassigned',
+        archive: 'archived',
+        restore: 'restored',
+      };
+      const verb = verbMap[action] || action;
       setFeedback({
         text:
           data.processedCount > 0
@@ -874,6 +885,35 @@ function App() {
       return `curl -X POST "${PUBLIC_API_URL}${webhookInfo.endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-webhook-token: ${tokenText}" \\\n  -d '{"name":"Ada Lovelace","email":"ada@analytical.io","subject":"Billing invoice question","message":"Please verify our March enterprise invoice total.","channel":"email"}'`;
     }
     return `await fetch("${PUBLIC_API_URL}${webhookInfo.endpoint}", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "x-webhook-token": "${tokenText}"\n  },\n  body: JSON.stringify({\n    name: "Ada Lovelace",\n    email: "ada@analytical.io",\n    subject: "Billing invoice question",\n    message: "Please verify our March enterprise invoice total.",\n    channel: "email"\n  })\n});`;
+  }
+
+  async function handleToggleArchive(id: string, archived: boolean) {
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot archive tickets.', type: 'error' });
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/archive`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({ archived }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Could not update archive status.');
+      }
+      setFeedback({
+        text: archived ? 'Ticket moved to Archived view.' : 'Ticket restored to active stream.',
+        type: 'success',
+      });
+      setSelectedIds((prev) => prev.filter((item) => item !== id));
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
   }
 
   // Ticket Ownership & Internal Team Notes
@@ -968,7 +1008,10 @@ function App() {
 
   // Filter & Search Logic
   const displayedList = useMemo(() => {
-    let list = inquiries;
+    let list =
+      activeTab === 'archived'
+        ? inquiries.filter((item) => Boolean(item.archivedAt))
+        : inquiries.filter((item) => !item.archivedAt);
 
     if (activeTab === 'approvals') {
       list = list.filter((item) => item.status === 'pending_approval');
@@ -1160,6 +1203,19 @@ function App() {
             <Clock size={18} />
             <span>Approval Queue</span>
             {metrics.pending > 0 && <span className="badge warning">{metrics.pending}</span>}
+          </button>
+
+          <button
+            className={`nav-item ${activeTab === 'archived' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('archived');
+              setSelectedContactEmail(null);
+              setMobileMenuOpen(false);
+            }}
+          >
+            <Archive size={18} />
+            <span>Archived</span>
+            {(metrics.archived || 0) > 0 && <span className="badge">{metrics.archived}</span>}
           </button>
 
           <button
@@ -2066,6 +2122,8 @@ function App() {
                   <h2>
                     {activeTab === 'approvals'
                       ? 'Human Approval Queue'
+                      : activeTab === 'archived'
+                      ? 'Archived Tickets'
                       : selectedContactEmail
                       ? `Inquiries for ${selectedContactEmail}`
                       : 'Activity Stream'}
@@ -2197,6 +2255,16 @@ function App() {
                                 </option>
                               ))}
                             </select>
+                            <button
+                              type="button"
+                              className="chip"
+                              disabled={bulkLoading}
+                              onClick={() =>
+                                void handleBulkAction(activeTab === 'archived' ? 'restore' : 'archive')
+                              }
+                            >
+                              {activeTab === 'archived' ? 'Restore Selected' : 'Archive Selected'}
+                            </button>
                           </>
                         ) : (
                           <span className="bulk-locked">Supervisor role needed for batch actions</span>
@@ -2220,10 +2288,12 @@ function App() {
                   <div className="empty-state">
                     <Inbox size={36} />
                     <p>
-                      {searchQuery || selectedCategory !== 'all' || selectedStatus !== 'all'
+                      {searchQuery || selectedCategory !== 'all' || selectedStatus !== 'all' || selectedOwner !== 'all'
                         ? 'No inquiries match your current search/filter criteria.'
                         : activeTab === 'approvals'
                         ? 'No inquiries pending approval. All caught up!'
+                        : activeTab === 'archived'
+                        ? 'No archived tickets yet.'
                         : 'No inquiries recorded yet. Submit your first inquiry to test.'}
                     </p>
                   </div>
@@ -2428,6 +2498,16 @@ function App() {
                                         </option>
                                       ))}
                                     </select>
+                                    {currentRole !== 'auditor' && (
+                                      <button
+                                        type="button"
+                                        className="btn-edit-draft"
+                                        onClick={() => void handleToggleArchive(item.id, !item.archivedAt)}
+                                      >
+                                        {item.archivedAt ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+                                        <span>{item.archivedAt ? 'Restore' : 'Archive'}</span>
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
 
