@@ -203,4 +203,29 @@ describe('FlowPilot Backend Integration Suite', () => {
       await new Promise((resolve) => receiver.close(resolve));
     }
   });
+
+  it('assigns ticket ownership and stores private internal team notes', async () => {
+    const created = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'Linus Torvalds', email: 'linus@kernel.org', subject: 'Login 2FA question', message: 'Need help resetting my account hardware key.',
+    });
+    assert.equal(created.status, 201);
+
+    const assigned = await api(`/api/inquiries/${created.data.id}/assign`, 'PATCH', { 'x-actor-role': 'agent' }, {
+      assignee: 'Sarah Chen (Billing)',
+    });
+    assert.equal(assigned.status, 200);
+    assert.equal(assigned.data.assignee, 'Sarah Chen (Billing)');
+
+    const noted = await api(`/api/inquiries/${created.data.id}/notes`, 'POST', { 'x-actor-role': 'supervisor' }, {
+      text: 'Verified customer domain ownership in CRM.',
+    });
+    assert.equal(noted.status, 201);
+    assert.equal(noted.data.notes.length, 1);
+    assert.equal(noted.data.notes[0].author, 'Lead Supervisor');
+
+    const auditorNote = await api(`/api/inquiries/${created.data.id}/notes`, 'POST', { 'x-actor-role': 'auditor' }, {
+      text: 'Should be blocked.',
+    });
+    assert.equal(auditorNote.status, 403);
+  });
 });

@@ -2148,6 +2148,151 @@ button, input, textarea, select {
   border: 1px solid var(--danger-border);
 }
 
+/* Ticket Ownership & Internal Team Notes */
+.owner-pill,
+.notes-count-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.owner-pill.assigned {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+
+.owner-pill.unassigned {
+  background: #f1f5f9;
+  color: var(--text-muted);
+}
+
+.notes-count-pill {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.team-collab-box {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.collab-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.collab-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #92400e;
+}
+
+.assign-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #78350f;
+}
+
+.assign-control select {
+  border: 1px solid #fcd34d;
+  border-radius: 7px;
+  background: #ffffff;
+  color: var(--text-main);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.notes-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.note-item {
+  background: #ffffff;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.note-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.75rem;
+  margin-bottom: 3px;
+}
+
+.note-role {
+  background: #fef3c7;
+  color: #92400e;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.note-item p {
+  font-size: 0.82rem;
+  color: var(--text-main);
+  line-height: 1.4;
+}
+
+.note-composer {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.note-composer input {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid #fcd34d;
+  border-radius: 8px;
+  background: #ffffff;
+  font-size: 0.82rem;
+  color: var(--text-main);
+}
+
+.btn-add-note {
+  background: #d97706;
+  color: #ffffff;
+  border: none;
+  border-radius: 8px;
+  padding: 8px 14px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-add-note:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .webhook-log-error {
   font-size: 0.8rem;
   color: #b91c1c;

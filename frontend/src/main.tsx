@@ -43,6 +43,8 @@ import {
   Play,
   Wand2,
   BellRing,
+  StickyNote,
+  UserPlus,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -62,6 +64,14 @@ interface Classification {
   sentiment?: string;
 }
 
+interface InternalNote {
+  id: string;
+  author: string;
+  role: string;
+  text: string;
+  at: string;
+}
+
 interface Inquiry {
   id: string;
   name: string;
@@ -74,11 +84,21 @@ interface Inquiry {
   classification: Classification;
   decisionReason?: string;
   isEdited?: boolean;
+  assignee?: string;
+  notes?: InternalNote[];
   slaTargetHours?: number;
   slaDeadline?: string;
   sentAt?: string;
   createdAt: string;
 }
+
+const TEAM_OPERATORS = [
+  'Lead Supervisor',
+  'Tier-1 Agent',
+  'Sarah Chen (Billing)',
+  'Marcus Vance (Tech Ops)',
+  'Priya Patel (Support)',
+];
 
 interface RulesConfig {
   confidenceThreshold: number;
@@ -277,6 +297,11 @@ function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
+  const [selectedOwner, setSelectedOwner] = useState<string>('all');
+
+  // Team Assignment & Internal Notes state
+  const [noteTextById, setNoteTextById] = useState<Record<string, string>>({});
+  const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
 
   // Draft editing & AI regenerate state
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
@@ -841,6 +866,63 @@ function App() {
     return `await fetch("${PUBLIC_API_URL}${webhookInfo.endpoint}", {\n  method: "POST",\n  headers: {\n    "Content-Type": "application/json",\n    "x-webhook-token": "${tokenText}"\n  },\n  body: JSON.stringify({\n    name: "Ada Lovelace",\n    email: "ada@analytical.io",\n    subject: "Billing invoice question",\n    message: "Please verify our March enterprise invoice total.",\n    channel: "email"\n  })\n});`;
   }
 
+  // Ticket Ownership & Internal Team Notes
+  async function handleAssignTicket(id: string, assignee: string) {
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot assign tickets.', type: 'error' });
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/assign`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({ assignee }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update ticket owner.');
+      setFeedback({
+        text: assignee ? `Ticket assigned to ${assignee}.` : 'Ticket returned to unassigned pool.',
+        type: 'success',
+      });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleAddNote(id: string) {
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot add internal notes.', type: 'error' });
+      return;
+    }
+    const text = (noteTextById[id] || '').trim();
+    if (text.length < 2) return;
+
+    setSavingNoteId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/notes`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save internal note.');
+      setNoteTextById((prev) => ({ ...prev, [id]: '' }));
+      setFeedback({ text: 'Internal team note added (private to operators).', type: 'success' });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingNoteId(null);
+    }
+  }
+
   // Export to CSV
   function handleExportCSV() {
     if (currentRole === 'agent') {
@@ -892,6 +974,12 @@ function App() {
       list = list.filter((item) => item.classification.category.toLowerCase() === selectedCategory.toLowerCase());
     }
 
+    if (selectedOwner === 'unassigned') {
+      list = list.filter((item) => !item.assignee);
+    } else if (selectedOwner !== 'all') {
+      list = list.filter((item) => item.assignee === selectedOwner);
+    }
+
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       list = list.filter(
@@ -904,7 +992,7 @@ function App() {
     }
 
     return list;
-  }, [inquiries, activeTab, selectedContactEmail, selectedStatus, selectedCategory, searchQuery]);
+  }, [inquiries, activeTab, selectedContactEmail, selectedStatus, selectedCategory, selectedOwner, searchQuery]);
 
   // Analytics Computation
   const analyticsData = useMemo(() => {
@@ -1980,6 +2068,19 @@ function App() {
                         </button>
                       ))}
                     </div>
+
+                    <div className="chip-group">
+                      <span className="chip-label">Owner:</span>
+                      {['all', 'unassigned', ...TEAM_OPERATORS].map((owner) => (
+                        <button
+                          key={owner}
+                          className={`chip ${selectedOwner === owner ? 'active' : ''}`}
+                          onClick={() => setSelectedOwner(owner)}
+                        >
+                          {owner === 'all' ? 'All' : owner === 'unassigned' ? 'Unassigned' : owner.split(' (')[0]}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -2088,6 +2189,16 @@ function App() {
                             <span className="tag engine">{item.classification.method}</span>
                           )}
                           {item.isEdited && <span className="tag edited">Human Edited</span>}
+                          <span className={`owner-pill ${item.assignee ? 'assigned' : 'unassigned'}`}>
+                            <UserPlus size={11} />
+                            <span>{item.assignee || 'Unassigned'}</span>
+                          </span>
+                          {(item.notes?.length || 0) > 0 && (
+                            <span className="notes-count-pill">
+                              <StickyNote size={11} />
+                              <span>{item.notes?.length} {item.notes?.length === 1 ? 'note' : 'notes'}</span>
+                            </span>
+                          )}
                           {renderSlaBadge(item)}
                           <span className="time-ago">
                             {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -2215,6 +2326,76 @@ function App() {
                                   <strong>Rejection Reason:</strong> {item.decisionReason}
                                 </div>
                               )}
+
+                              {/* Ticket Ownership & Internal Team Notes */}
+                              <div className="team-collab-box">
+                                <div className="collab-header">
+                                  <div className="collab-title">
+                                    <StickyNote size={14} />
+                                    <span>Internal Team Notes &amp; Assignment</span>
+                                  </div>
+                                  <div className="assign-control">
+                                    <label htmlFor={`assign-${item.id}`}>Owner:</label>
+                                    <select
+                                      id={`assign-${item.id}`}
+                                      disabled={currentRole === 'auditor'}
+                                      value={item.assignee || ''}
+                                      onChange={(e) => void handleAssignTicket(item.id, e.target.value)}
+                                    >
+                                      <option value="">Unassigned</option>
+                                      {TEAM_OPERATORS.map((op) => (
+                                        <option key={op} value={op}>
+                                          {op}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+
+                                {(item.notes || []).length > 0 && (
+                                  <div className="notes-thread">
+                                    {(item.notes || []).map((note) => (
+                                      <div className="note-item" key={note.id}>
+                                        <div className="note-meta">
+                                          <strong>{note.author}</strong>
+                                          <span className="note-role">{note.role}</span>
+                                          <span className="time-ago">
+                                            {new Date(note.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                          </span>
+                                        </div>
+                                        <p>{note.text}</p>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {currentRole !== 'auditor' && (
+                                  <div className="note-composer">
+                                    <input
+                                      type="text"
+                                      placeholder="Add internal note (never sent to customer)..."
+                                      value={noteTextById[item.id] || ''}
+                                      onChange={(e) =>
+                                        setNoteTextById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void handleAddNote(item.id);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn-add-note"
+                                      disabled={savingNoteId === item.id || (noteTextById[item.id] || '').trim().length < 2}
+                                      onClick={() => void handleAddNote(item.id)}
+                                    >
+                                      {savingNoteId === item.id ? 'Saving...' : 'Add Note'}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           )}
                         </div>

@@ -73,6 +73,14 @@ const alertsSchema = z.object({
   notifyOnDispatch: z.boolean(),
 });
 
+const assignSchema = z.object({
+  assignee: z.string().trim().max(80),
+});
+
+const noteSchema = z.object({
+  text: z.string().trim().min(2, 'Note must be at least 2 characters').max(1000),
+});
+
 const rulesSchema = z.object({
   confidenceThreshold: z.number().min(0.5).max(0.99),
   autoApproveLowRisk: z.boolean(),
@@ -283,6 +291,7 @@ async function ingestInquiry(store, data, source = 'ui') {
     },
     draft: aiResult.draft,
     status,
+    notes: [],
     slaTargetHours,
     slaDeadline,
     createdAt: now,
@@ -395,6 +404,77 @@ app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
 
   await writeStore(store);
   res.json(inquiry);
+}));
+
+// Assign Ticket Owner
+app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot assign tickets.' });
+  }
+
+  const parsed = assignSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid assignee', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+
+  const nextAssignee = parsed.data.assignee || '';
+  if (nextAssignee) {
+    inquiry.assignee = nextAssignee;
+  } else {
+    delete inquiry.assignee;
+  }
+  inquiry.updatedAt = new Date().toISOString();
+
+  logAudit(store, 'ticket_assigned', inquiry.id, {
+    assignee: nextAssignee || 'unassigned',
+    actor: actor.name,
+    role: actor.role,
+  });
+
+  await writeStore(store);
+  res.json(inquiry);
+}));
+
+// Add Internal Team Note (Private to operators, never dispatched to customers)
+app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot post notes.' });
+  }
+
+  const parsed = noteSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid note content', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+
+  const note = {
+    id: crypto.randomUUID(),
+    author: actor.name,
+    role: actor.role,
+    text: parsed.data.text,
+    at: new Date().toISOString(),
+  };
+
+  inquiry.notes = [note, ...(inquiry.notes || [])];
+  inquiry.updatedAt = note.at;
+
+  logAudit(store, 'internal_note_added', inquiry.id, {
+    noteId: note.id,
+    actor: actor.name,
+    role: actor.role,
+  });
+
+  await writeStore(store);
+  res.status(201).json(inquiry);
 }));
 
 // Human Decisions (Approve / Reject)
