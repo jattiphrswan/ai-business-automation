@@ -83,6 +83,17 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(created.status, 201);
     assert.equal(created.data.status, 'pending_approval');
 
+    const regenerated = await api(`/api/inquiries/${created.data.id}/regenerate`, 'POST', { 'x-actor-role': 'agent' }, {
+      tone: 'empathetic',
+    });
+    assert.equal(regenerated.status, 200);
+    assert.equal(regenerated.data.classification.method, 'rules-empathetic');
+
+    const auditorRegen = await api(`/api/inquiries/${created.data.id}/regenerate`, 'POST', { 'x-actor-role': 'auditor' }, {
+      tone: 'concise',
+    });
+    assert.equal(auditorRegen.status, 403);
+
     const edited = await api(`/api/inquiries/${created.data.id}/draft`, 'PATCH', { 'x-actor-role': 'agent' }, {
       draft: 'Hi {{name}}, refund for {{subject}} [{{refId}}] in {{category}} is approved.',
     });

@@ -41,6 +41,7 @@ import {
   Copy,
   KeyRound,
   Play,
+  Wand2,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -49,6 +50,7 @@ const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.o
 
 type ChannelType = 'web_form' | 'email' | 'whatsapp' | 'stripe_webhook';
 type OperatorRole = 'supervisor' | 'agent' | 'auditor';
+type DraftTone = 'professional' | 'empathetic' | 'concise';
 
 interface Classification {
   category: string;
@@ -251,10 +253,12 @@ function App() {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
 
-  // Draft editing state
+  // Draft editing & AI regenerate state
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [draftEditText, setDraftEditText] = useState<string>('');
   const [savingDraft, setSavingDraft] = useState(false);
+  const [draftTone, setDraftTone] = useState<DraftTone>('professional');
+  const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
 
   // Fetch all data
   async function fetchData(clearFeedback = false, roleOverride?: OperatorRole) {
@@ -484,6 +488,34 @@ function App() {
     const greeting = `Hi ${item.name},\n\nRegarding "${item.subject}" [Ref #${item.id.slice(0, 8)}]:\n\n`;
     const closing = `\n\nBest regards,\nCustomer Operations Team`;
     setDraftEditText(`${greeting}${body}${closing}`);
+  }
+
+  async function handleRegenerateDraft(id: string) {
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot regenerate drafts.', type: 'error' });
+      return;
+    }
+
+    setRegeneratingId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/regenerate`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({ tone: draftTone }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to regenerate draft.');
+
+      setFeedback({ text: `AI draft regenerated in "${draftTone}" tone.`, type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRegeneratingId(null);
+    }
   }
 
   async function handleSaveDraft(id: string) {
@@ -1898,14 +1930,36 @@ function App() {
                                     item.status !== 'sent' &&
                                     !isEditingThisDraft &&
                                     currentRole !== 'auditor' && (
-                                      <button
-                                        type="button"
-                                        className="btn-edit-draft"
-                                        onClick={() => startEditingDraft(item)}
-                                      >
-                                        <Edit3 size={13} />
-                                        <span>Edit Draft</span>
-                                      </button>
+                                      <div className="draft-controls">
+                                        <select
+                                          className="tone-select"
+                                          aria-label="Select AI draft tone"
+                                          value={draftTone}
+                                          onChange={(e) => setDraftTone(e.target.value as DraftTone)}
+                                          disabled={regeneratingId === item.id}
+                                        >
+                                          <option value="professional">Professional</option>
+                                          <option value="empathetic">Empathetic</option>
+                                          <option value="concise">Concise</option>
+                                        </select>
+                                        <button
+                                          type="button"
+                                          className="btn-regenerate-draft"
+                                          disabled={regeneratingId === item.id}
+                                          onClick={() => void handleRegenerateDraft(item.id)}
+                                        >
+                                          <Wand2 size={13} />
+                                          <span>{regeneratingId === item.id ? 'Rewriting...' : 'Regenerate'}</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn-edit-draft"
+                                          onClick={() => startEditingDraft(item)}
+                                        >
+                                          <Edit3 size={13} />
+                                          <span>Edit Draft</span>
+                                        </button>
+                                      </div>
                                     )}
                                 </div>
 

@@ -7,7 +7,7 @@ import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES } from './services/store.js';
-import { analyzeAndDraft } from './services/ai.js';
+import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus } from './services/mailer.js';
 
 const app = express();
@@ -54,6 +54,10 @@ const inquirySchema = z.object({
 
 const draftEditSchema = z.object({
   draft: z.string().trim().min(5, 'Draft must be at least 5 characters').max(10000),
+});
+
+const regenerateSchema = z.object({
+  tone: z.enum(['professional', 'empathetic', 'concise']).default('professional'),
 });
 
 const rulesSchema = z.object({
@@ -252,6 +256,42 @@ app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
   inquiry.isEdited = true;
 
   logAudit(store, 'draft_edited', inquiry.id, { actor: actor.name, role: actor.role });
+  await writeStore(store);
+  res.json(inquiry);
+}));
+
+// Regenerate Draft with Chosen Tone
+app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot regenerate drafts.' });
+  }
+
+  const parsed = regenerateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid tone option', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (inquiry.status === 'approved' || inquiry.status === 'sent') {
+    return res.status(400).json({ error: 'Cannot regenerate an already approved or sent response' });
+  }
+
+  const result = await regenerateDraft(inquiry, parsed.data.tone);
+  inquiry.draft = result.draft;
+  inquiry.classification.method = result.method;
+  inquiry.updatedAt = new Date().toISOString();
+
+  logAudit(store, 'draft_regenerated', inquiry.id, {
+    tone: parsed.data.tone,
+    method: result.method,
+    actor: actor.name,
+    role: actor.role,
+  });
+
   await writeStore(store);
   res.json(inquiry);
 }));

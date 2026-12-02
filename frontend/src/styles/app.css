@@ -995,6 +995,8 @@ button, input, textarea, select {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 8px;
 }
 
@@ -1007,6 +1009,25 @@ button, input, textarea, select {
   font-weight: 700;
 }
 
+.draft-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tone-select {
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background-color: #ffffff;
+  color: var(--text-main);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.btn-regenerate-draft,
 .btn-edit-draft {
   display: flex;
   align-items: center;
@@ -1022,10 +1043,22 @@ button, input, textarea, select {
   transition: all 0.15s ease;
 }
 
+.btn-regenerate-draft {
+  background-color: var(--primary-subtle);
+  color: var(--primary);
+  border-color: rgba(79, 70, 229, 0.25);
+}
+
+.btn-regenerate-draft:hover:not(:disabled),
 .btn-edit-draft:hover {
   background-color: #f1f5f9;
   color: var(--primary);
   border-color: var(--primary-subtle);
+}
+
+.btn-regenerate-draft:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .draft-editor {

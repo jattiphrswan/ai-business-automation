@@ -130,6 +130,10 @@ Message: ${message}`;
   };
 }
 
+function isUsableKey(key) {
+  return Boolean(key && !['disabled', 'none', 'placeholder'].includes(String(key).trim().toLowerCase()));
+}
+
 /**
  * Main export: Analyzes the inquiry and drafts a response.
  */
@@ -137,7 +141,7 @@ export async function analyzeAndDraft(name, subject, message) {
   const geminiKey = process.env.GEMINI_API_KEY;
   const openaiKey = process.env.OPENAI_API_KEY;
 
-  if (geminiKey) {
+  if (isUsableKey(geminiKey)) {
     try {
       return await callGemini(geminiKey, name, subject, message);
     } catch (err) {
@@ -145,7 +149,7 @@ export async function analyzeAndDraft(name, subject, message) {
     }
   }
 
-  if (openaiKey) {
+  if (isUsableKey(openaiKey)) {
     try {
       return await callOpenAI(openaiKey, name, subject, message);
     } catch (err) {
@@ -154,4 +158,104 @@ export async function analyzeAndDraft(name, subject, message) {
   }
 
   return localAnalyze(name, subject, message);
+}
+
+function localRegenerate(inquiry, tone) {
+  const name = inquiry.name || 'Customer';
+  const subject = inquiry.subject || 'your request';
+  const category = inquiry.classification?.category || 'general';
+
+  const bodies = {
+    professional: {
+      billing: `Thank you for contacting us regarding "${subject}". Our billing specialists have queued your account for immediate verification and will provide a status update shortly.`,
+      sales: `Thank you for your interest in FlowPilot regarding "${subject}". Our solutions team is preparing pricing and deployment details tailored to your requirements.`,
+      support: `Thank you for reporting the issue with "${subject}". Our engineering support team is investigating the root cause and will update you with next steps.`,
+      account: `Thank you for reaching out about "${subject}". Our account security team is reviewing verification options so we can safely restore full access.`,
+      general: `Thank you for contacting us regarding "${subject}". Your request is being reviewed by our operations team and we will follow up promptly.`,
+    },
+    empathetic: {
+      billing: `I completely understand how frustrating billing concerns around "${subject}" can be. We are prioritizing your account review right now and will make sure this gets sorted out quickly for you.`,
+      sales: `We really appreciate you considering us for "${subject}". We'd love to make evaluating FlowPilot effortless for your team and will share clear options soon.`,
+      support: `I'm sorry for the disruption caused by "${subject}". Our technical team is actively looking into this right away so we can get things running smoothly for you again.`,
+      account: `Being locked out or stuck with "${subject}" is never fun—we're on it. Our team is checking your account right now to help get you back in safely.`,
+      general: `Thanks so much for reaching out about "${subject}". We hear you and our team is taking a close look so we can help right away.`,
+    },
+    concise: {
+      billing: `We're reviewing "${subject}" with our billing team and will follow up with an update shortly.`,
+      sales: `Thanks for asking about "${subject}". We'll send pricing and next steps over shortly.`,
+      support: `We've logged "${subject}" with technical support and will report back once verified.`,
+      account: `Our account team is reviewing "${subject}" and will send verification steps shortly.`,
+      general: `We've received "${subject}" and will follow up with an update soon.`,
+    },
+  };
+
+  const selected = bodies[tone] || bodies.professional;
+  const paragraph = selected[category] || selected.general;
+  const greeting = tone === 'concise' ? `Hi ${name},` : `Hi ${name},\n`;
+  const closing = tone === 'concise' ? 'Best,\nFlowPilot Ops' : 'Best regards,\nCustomer Operations Team';
+
+  return {
+    draft: `${greeting}\n${paragraph}\n\n${closing}`,
+    method: `rules-${tone}`,
+  };
+}
+
+/**
+ * Regenerates a draft response using the requested tone.
+ */
+export async function regenerateDraft(inquiry, tone = 'professional') {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const openaiKey = process.env.OPENAI_API_KEY;
+  const prompt = `Rewrite a customer support reply in a ${tone} tone. Keep it accurate, polite, and concise.
+
+Customer Name: ${inquiry.name}
+Subject: ${inquiry.subject}
+Original Message: ${inquiry.message}
+Category: ${inquiry.classification?.category || 'general'}
+
+Respond ONLY with JSON: { "draft": "..." }`;
+
+  if (isUsableKey(geminiKey)) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const parsed = JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+        if (parsed.draft) return { draft: parsed.draft, method: `gemini-${tone}` };
+      }
+    } catch (err) {
+      console.warn('Gemini regenerate failed, falling back locally:', err.message);
+    }
+  }
+
+  if (isUsableKey(openaiKey)) {
+    try {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${openaiKey}` },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          response_format: { type: 'json_object' },
+          messages: [{ role: 'user', content: prompt }],
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const parsed = JSON.parse(data?.choices?.[0]?.message?.content || '{}');
+        if (parsed.draft) return { draft: parsed.draft, method: `openai-${tone}` };
+      }
+    } catch (err) {
+      console.warn('OpenAI regenerate failed, falling back locally:', err.message);
+    }
+  }
+
+  return localRegenerate(inquiry, tone);
 }
