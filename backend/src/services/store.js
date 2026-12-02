@@ -44,6 +44,7 @@ const TABLE_SCHEMA_SQL = `
     is_edited INTEGER DEFAULT 0,
     sla_target_hours INTEGER,
     sla_deadline TEXT,
+    delivery_json TEXT,
     sent_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -110,6 +111,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
       ...(row.is_edited ? { isEdited: true } : {}),
       ...(row.sla_target_hours != null ? { slaTargetHours: row.sla_target_hours } : {}),
       ...(row.sla_deadline ? { slaDeadline: row.sla_deadline } : {}),
+      ...(row.delivery_json ? { delivery: JSON.parse(row.delivery_json) } : {}),
       ...(row.sent_at ? { sentAt: row.sent_at } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -144,6 +146,10 @@ async function createSqliteAdapter() {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   db.exec(`PRAGMA journal_mode = WAL; ${TABLE_SCHEMA_SQL}`);
+  const cols = db.prepare('PRAGMA table_info(inquiries)').all();
+  if (!cols.some((c) => c.name === 'delivery_json')) {
+    db.exec('ALTER TABLE inquiries ADD COLUMN delivery_json TEXT;');
+  }
 
   function write(store) {
     db.exec('BEGIN');
@@ -157,15 +163,16 @@ async function createSqliteAdapter() {
         INSERT INTO inquiries (
           id, name, email, subject, message, channel, contact_id,
           classification_json, draft, status, decision_reason, is_edited,
-          sla_target_hours, sla_deadline, sent_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          sla_target_hours, sla_deadline, delivery_json, sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const item of store.inquiries) {
         insInquiry.run(
           item.id, item.name, item.email, item.subject, item.message,
           item.channel || 'web_form', item.contactId || '', JSON.stringify(item.classification || {}),
           item.draft, item.status, item.decisionReason || null, item.isEdited ? 1 : 0,
-          item.slaTargetHours ?? null, item.slaDeadline || null, item.sentAt || null,
+          item.slaTargetHours ?? null, item.slaDeadline || null,
+          item.delivery ? JSON.stringify(item.delivery) : null, item.sentAt || null,
           item.createdAt, item.updatedAt || item.createdAt
         );
       }
@@ -240,6 +247,7 @@ async function createPostgresAdapter(connectionString) {
   await pool.query(`
     ALTER TABLE contacts ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+    ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS delivery_json TEXT;
     ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
     ALTER TABLE webhook_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
   `);
@@ -262,13 +270,14 @@ async function createPostgresAdapter(connectionString) {
           `INSERT INTO inquiries (
             id, name, email, subject, message, channel, contact_id,
             classification_json, draft, status, decision_reason, is_edited,
-            sla_target_hours, sla_deadline, sent_at, created_at, updated_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+            sla_target_hours, sla_deadline, delivery_json, sent_at, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
           [
             item.id, item.name, item.email, item.subject, item.message,
             item.channel || 'web_form', item.contactId || '', JSON.stringify(item.classification || {}),
             item.draft, item.status, item.decisionReason || null, item.isEdited ? 1 : 0,
-            item.slaTargetHours ?? null, item.slaDeadline || null, item.sentAt || null,
+            item.slaTargetHours ?? null, item.slaDeadline || null,
+            item.delivery ? JSON.stringify(item.delivery) : null, item.sentAt || null,
             item.createdAt, item.updatedAt || item.createdAt,
           ]
         );

@@ -1,0 +1,150 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const PORT = 4095;
+const BASE = `http://localhost:${PORT}`;
+const tmpSeed = path.resolve(import.meta.dirname, '../src/data/tmp_suite_seed.json');
+const tmpDb = path.resolve(import.meta.dirname, '../src/data/tmp_suite_seed.db');
+
+let serverProc;
+
+async function api(route, method = 'GET', headers = {}, body) {
+  const res = await fetch(`${BASE}${route}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, data };
+}
+
+async function waitForHealth() {
+  for (let i = 0; i < 30; i++) {
+    try {
+      const res = await fetch(`${BASE}/api/health`);
+      if (res.ok) return;
+    } catch {
+      // retry until ready
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error('Test API server failed to boot in time');
+}
+
+describe('FlowPilot Backend Integration Suite', () => {
+  before(async () => {
+    fs.writeFileSync(tmpSeed, JSON.stringify({ inquiries: [], contacts: [], audit: [] }));
+    serverProc = spawn(process.execPath, ['src/server.js'], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, PORT: String(PORT), DATA_FILE: './src/data/tmp_suite_seed.json', DATABASE_URL: '' },
+      stdio: 'ignore',
+    });
+    await waitForHealth();
+  });
+
+  after(async () => {
+    if (serverProc) serverProc.kill();
+    await new Promise((r) => setTimeout(r, 250));
+    for (const file of [tmpSeed, tmpDb, `${tmpDb}-wal`, `${tmpDb}-shm`]) {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+  });
+
+  it('exposes health, SQLite storage, and mailer status', async () => {
+    const res = await api('/api/health');
+    assert.equal(res.status, 200);
+    assert.equal(res.data.ok, true);
+    assert.equal(res.data.storage.engine, 'sqlite');
+    assert.equal(res.data.mailer.provider, 'simulated');
+  });
+
+  it('enforces RBAC permissions across roles', async () => {
+    const auditorCreate = await api('/api/inquiries', 'POST', { 'x-actor-role': 'auditor' }, {
+      name: 'Blocked User', email: 'b@test.com', subject: 'Hello world', message: 'Auditor should not create inquiries.',
+    });
+    assert.equal(auditorCreate.status, 403);
+
+    const agentRules = await api('/api/rules', 'PATCH', { 'x-actor-role': 'agent' }, {
+      confidenceThreshold: 0.9, autoApproveLowRisk: true, slaHighPriorityHours: 2, slaNormalPriorityHours: 24, alwaysFlagCategories: ['billing'],
+    });
+    assert.equal(agentRules.status, 403);
+  });
+
+  it('handles full inquiry -> edit variables -> approve -> mail dispatch flow', async () => {
+    const created = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'Ada Lovelace',
+      email: 'ada@analytical.io',
+      subject: 'Urgent refund request',
+      message: 'Please process an urgent billing refund for our team account.',
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.status, 'pending_approval');
+
+    const edited = await api(`/api/inquiries/${created.data.id}/draft`, 'PATCH', { 'x-actor-role': 'agent' }, {
+      draft: 'Hi {{name}}, refund for {{subject}} [{{refId}}] in {{category}} is approved.',
+    });
+    assert.equal(edited.status, 200);
+    assert.equal(edited.data.isEdited, true);
+
+    const agentApprove = await api(`/api/approvals/${created.data.id}/approve`, 'POST', { 'x-actor-role': 'agent' }, {});
+    assert.equal(agentApprove.status, 403);
+
+    const supApprove = await api(`/api/approvals/${created.data.id}/approve`, 'POST', { 'x-actor-role': 'supervisor' }, {});
+    assert.equal(supApprove.status, 200);
+    assert.equal(supApprove.data.status, 'approved');
+
+    const sent = await api(`/api/inquiries/${created.data.id}/send`, 'POST', { 'x-actor-role': 'supervisor' }, {});
+    assert.equal(sent.status, 200);
+    assert.equal(sent.data.status, 'sent');
+    assert.equal(sent.data.delivery.provider, 'simulated');
+    assert.match(sent.data.draft, /Ada Lovelace/);
+    assert.match(sent.data.draft, new RegExp(created.data.id.slice(0, 8)));
+  });
+
+  it('processes bulk approve and bulk send atomically', async () => {
+    const one = await api('/api/inquiries', 'POST', { 'x-actor-role': 'supervisor' }, {
+      name: 'Grace Hopper', email: 'grace@navy.mil', subject: 'Urgent outage report', message: 'System outage needs immediate review asap.',
+    });
+    assert.equal(one.data.status, 'pending_approval');
+
+    const bulkApprove = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+      ids: [one.data.id], action: 'approve',
+    });
+    assert.equal(bulkApprove.status, 200);
+    assert.equal(bulkApprove.data.processedCount, 1);
+
+    const bulkSend = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+      ids: [one.data.id], action: 'send',
+    });
+    assert.equal(bulkSend.status, 200);
+    assert.equal(bulkSend.data.processedCount, 1);
+  });
+
+  it('authenticates webhooks, logs errors, and rotates secrets', async () => {
+    const whInfo = await api('/api/webhooks', 'GET', { 'x-actor-role': 'supervisor' });
+    assert.equal(whInfo.status, 200);
+
+    const unauthorized = await api('/api/webhooks/incoming', 'POST', { 'x-webhook-token': 'invalid' }, {
+      name: 'Bad', email: 'bad@test.io', subject: 'Bad hook', message: 'Should be rejected.',
+    });
+    assert.equal(unauthorized.status, 401);
+
+    const ingested = await api('/api/webhooks/incoming', 'POST', { 'x-webhook-token': whInfo.data.token }, {
+      senderName: 'Stripe Hook', from: 'stripe@billing.io', topic: 'Chargeback alert', body: 'Urgent chargeback event opened today.',
+    });
+    assert.equal(ingested.status, 201);
+    assert.equal(ingested.data.ok, true);
+
+    const rotated = await api('/api/webhooks/rotate', 'POST', { 'x-actor-role': 'supervisor' });
+    assert.equal(rotated.status, 200);
+    assert.ok(rotated.data.token.startsWith('fp_wh_'));
+
+    const oldRejected = await api('/api/webhooks/incoming', 'POST', { 'x-webhook-token': whInfo.data.token }, {
+      name: 'Old', email: 'old@test.io', subject: 'Old token', message: 'Must fail with old token.',
+    });
+    assert.equal(oldRejected.status, 401);
+  });
+});

@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES } from './services/store.js';
 import { analyzeAndDraft } from './services/ai.js';
+import { sendCustomerEmail, getMailerStatus } from './services/mailer.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -88,6 +89,7 @@ app.get('/api/health', wrap(async (_req, res) => {
     ok: true,
     mode: process.env.GEMINI_API_KEY ? 'gemini-ai' : process.env.OPENAI_API_KEY ? 'openai' : 'smart-rules',
     storage: await getStorageInfo(),
+    mailer: getMailerStatus(),
     timestamp: new Date().toISOString(),
   });
 }));
@@ -286,6 +288,16 @@ async function handleDecision(req, res, decision) {
 app.post('/api/approvals/:id/approve', wrap((req, res) => handleDecision(req, res, 'approved')));
 app.post('/api/approvals/:id/reject', wrap((req, res) => handleDecision(req, res, 'rejected')));
 
+async function dispatchInquiry(inquiry, now = new Date().toISOString()) {
+  const delivery = await sendCustomerEmail(inquiry);
+  inquiry.draft = delivery.renderedBody;
+  inquiry.delivery = { provider: delivery.provider, messageId: delivery.messageId };
+  inquiry.status = 'sent';
+  inquiry.sentAt = now;
+  inquiry.updatedAt = now;
+  return delivery;
+}
+
 // Send Approved Draft to Customer
 app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
   const actor = getActor(req);
@@ -301,12 +313,12 @@ app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Only approved drafts can be delivered to customer' });
   }
 
-  inquiry.status = 'sent';
-  inquiry.sentAt = new Date().toISOString();
-  inquiry.updatedAt = inquiry.sentAt;
+  const delivery = await dispatchInquiry(inquiry);
 
   logAudit(store, 'response_sent', inquiry.id, {
     recipient: inquiry.email,
+    provider: delivery.provider,
+    messageId: delivery.messageId,
     actor: actor.name,
     role: actor.role,
   });
@@ -341,9 +353,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
     } else if (action === 'send' && inquiry.status === 'approved') {
-      inquiry.status = 'sent';
-      inquiry.sentAt = now;
-      inquiry.updatedAt = now;
+      await dispatchInquiry(inquiry, now);
       updatedIds.push(inquiry.id);
     }
   }

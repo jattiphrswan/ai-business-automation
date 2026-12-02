@@ -241,6 +241,10 @@ function App() {
   const [rejectReason, setRejectReason] = useState('');
   const [rejecting, setRejecting] = useState(false);
   const [storageEngine, setStorageEngine] = useState<string>('sqlite');
+  const [mailerInfo, setMailerInfo] = useState<{ provider: string; configured: boolean }>({
+    provider: 'simulated',
+    configured: false,
+  });
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -282,6 +286,7 @@ function App() {
       if (resHealth.ok) {
         const healthData = await resHealth.json();
         if (healthData?.storage?.engine) setStorageEngine(healthData.storage.engine);
+        if (healthData?.mailer) setMailerInfo(healthData.mailer);
       }
       if (clearFeedback) setFeedback(null);
     } catch (err) {
@@ -435,8 +440,11 @@ function App() {
       }
       const data = await res.json();
 
-      setSendSuccessReceipt(`Delivered to ${data.email} at ${new Date(data.sentAt).toLocaleTimeString()}`);
-      setFeedback({ text: `Response successfully delivered to ${data.email}!`, type: 'success' });
+      const providerLabel = (data.delivery?.provider || mailerInfo.provider).toUpperCase();
+      setSendSuccessReceipt(
+        `Delivered via ${providerLabel} to ${data.email} (${data.delivery?.messageId || 'queued'}) at ${new Date(data.sentAt).toLocaleTimeString()}`
+      );
+      setFeedback({ text: `Response delivered to ${data.email} via ${providerLabel}!`, type: 'success' });
       await fetchData();
 
       setTimeout(() => {
@@ -460,10 +468,22 @@ function App() {
     setDraftEditText(item.draft);
   }
 
-  function insertTemplate(templateText: string, inquiryName: string) {
-    const greeting = `Hi ${inquiryName},\n\n`;
+  function interpolateDraft(text: string, item: Inquiry) {
+    const vars: Record<string, string> = {
+      name: item.name || 'Customer',
+      email: item.email || '',
+      subject: item.subject || '',
+      category: item.classification?.category || 'general',
+      refid: item.id.slice(0, 8),
+    };
+    return text.replace(/\{\{\s*(name|email|subject|category|refId)\s*\}\}/gi, (_m, k) => vars[k.toLowerCase()] ?? '');
+  }
+
+  function insertTemplate(templateText: string, item: Inquiry) {
+    const body = interpolateDraft(templateText, item);
+    const greeting = `Hi ${item.name},\n\nRegarding "${item.subject}" [Ref #${item.id.slice(0, 8)}]:\n\n`;
     const closing = `\n\nBest regards,\nCustomer Operations Team`;
-    setDraftEditText(`${greeting}${templateText}${closing}`);
+    setDraftEditText(`${greeting}${body}${closing}`);
   }
 
   async function handleSaveDraft(id: string) {
@@ -1903,7 +1923,7 @@ function App() {
                                             key={tmpl.id}
                                             type="button"
                                             className="template-chip"
-                                            onClick={() => insertTemplate(tmpl.text, item.name)}
+                                            onClick={() => insertTemplate(tmpl.text, item)}
                                             title="Click to apply this template"
                                           >
                                             {tmpl.name}
@@ -2040,7 +2060,9 @@ function App() {
                     <CheckCircle2 size={44} />
                     <h4>Response Delivered!</h4>
                     <p>{sendSuccessReceipt}</p>
-                    <span className="dispatch-badge">SMTP Status: 250 OK (Queued for Delivery)</span>
+                    <span className="dispatch-badge">
+                      {mailerInfo.configured ? `${mailerInfo.provider.toUpperCase()} Delivered` : 'Local Sandbox Simulation'}
+                    </span>
                   </div>
                 ) : (
                   <>
@@ -2066,11 +2088,13 @@ function App() {
                     <div className="email-preview-envelope">
                       <div className="email-preview-header">
                         <div className="email-logo">FlowPilot</div>
-                        <span className="email-secure-badge">Verified TLS Encryption</span>
+                        <span className="email-secure-badge">
+                          {mailerInfo.configured ? `Live ${mailerInfo.provider.toUpperCase()} Transport` : 'TLS Preview (Simulated)'}
+                        </span>
                       </div>
 
                       <div className="email-preview-content">
-                        <pre>{sendModalInquiry.draft}</pre>
+                        <pre>{interpolateDraft(sendModalInquiry.draft, sendModalInquiry)}</pre>
                       </div>
 
                       <div className="email-preview-footer">
