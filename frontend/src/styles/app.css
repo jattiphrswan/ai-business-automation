@@ -744,6 +744,7 @@ button, input, textarea, select {
 }
 
 .form-group input,
+.form-group select,
 .form-group textarea {
   width: 100%;
   padding: 11px 14px;
@@ -756,6 +757,7 @@ button, input, textarea, select {
 }
 
 .form-group input:focus,
+.form-group select:focus,
 .form-group textarea:focus {
   outline: none;
   border-color: var(--primary);
@@ -763,6 +765,7 @@ button, input, textarea, select {
 }
 
 .form-group input:disabled,
+.form-group select:disabled,
 .form-group textarea:disabled {
   background-color: #f8fafc;
   color: var(--text-muted);

@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -157,5 +158,49 @@ describe('FlowPilot Backend Integration Suite', () => {
       name: 'Old', email: 'old@test.io', subject: 'Old token', message: 'Must fail with old token.',
     });
     assert.equal(oldRejected.status, 401);
+  });
+
+  it('delivers outbound Slack/Discord team alerts on escalation and test trigger', async () => {
+    const received = [];
+    const receiver = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        received.push(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+
+    await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const { port } = receiver.address();
+
+    try {
+      const agentAttempt = await api('/api/alerts', 'PATCH', { 'x-actor-role': 'agent' }, {
+        enabled: true, provider: 'slack', webhookUrl: `http://127.0.0.1:${port}/hook`,
+        notifyOnHighPriority: true, notifyOnEscalation: true, notifyOnDispatch: false,
+      });
+      assert.equal(agentAttempt.status, 403);
+
+      const saved = await api('/api/alerts', 'PATCH', { 'x-actor-role': 'supervisor' }, {
+        enabled: true, provider: 'slack', webhookUrl: `http://127.0.0.1:${port}/hook`,
+        notifyOnHighPriority: true, notifyOnEscalation: true, notifyOnDispatch: false,
+      });
+      assert.equal(saved.status, 200);
+
+      const testRes = await api('/api/alerts/test', 'POST', { 'x-actor-role': 'supervisor' }, {});
+      assert.equal(testRes.status, 200);
+      assert.equal(testRes.data.ok, true);
+
+      await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+        name: 'Alert Trigger', email: 'alert@test.io', subject: 'Urgent outage', message: 'Production outage urgent asap.',
+      });
+
+      assert.equal(received.length, 2);
+      assert.match(received[0].text, /FlowPilot Test Alert/);
+      assert.match(received[1].text, /FlowPilot Escalation Required/);
+    } finally {
+      await new Promise((resolve) => receiver.close(resolve));
+    }
   });
 });

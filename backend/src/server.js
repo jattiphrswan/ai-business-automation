@@ -6,9 +6,10 @@ import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES } from './services/store.js';
+import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES, DEFAULT_ALERTS } from './services/store.js';
 import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus } from './services/mailer.js';
+import { sendAlertNotification } from './services/alerts.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -58,6 +59,18 @@ const draftEditSchema = z.object({
 
 const regenerateSchema = z.object({
   tone: z.enum(['professional', 'empathetic', 'concise']).default('professional'),
+});
+
+const alertsSchema = z.object({
+  enabled: z.boolean(),
+  provider: z.enum(['slack', 'discord', 'custom']),
+  webhookUrl: z.string().trim().max(500).refine(
+    (val) => val === '' || /^https?:\/\/.+/i.test(val),
+    'Webhook URL must be blank or start with http:// / https://'
+  ),
+  notifyOnHighPriority: z.boolean(),
+  notifyOnEscalation: z.boolean(),
+  notifyOnDispatch: z.boolean(),
 });
 
 const rulesSchema = z.object({
@@ -146,6 +159,87 @@ app.patch('/api/rules', wrap(async (req, res) => {
   res.json(store.rules);
 }));
 
+// Outbound Team Alerts (Slack / Discord / Custom Webhook)
+function maskWebhookUrl(url) {
+  if (!url) return '';
+  if (url.length <= 24) return '••••••••';
+  return `${url.slice(0, 20)}••••••••${url.slice(-6)}`;
+}
+
+async function fireRuleAlert(store, eventType, inquiry) {
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  if (!alerts.enabled || !alerts.webhookUrl) return;
+  const result = await sendAlertNotification(alerts, eventType, {
+    inquiryId: inquiry.id,
+    name: inquiry.name,
+    email: inquiry.email,
+    subject: inquiry.subject,
+    category: inquiry.classification?.category,
+    priority: inquiry.classification?.priority,
+    status: inquiry.status,
+  });
+  if (!result.skipped) {
+    logAudit(store, result.sent ? 'alert_dispatched' : 'alert_failed', inquiry.id, {
+      eventType,
+      provider: alerts.provider,
+      ...(result.error ? { error: result.error } : {}),
+    });
+  }
+}
+
+app.get('/api/alerts', wrap(async (req, res) => {
+  const actor = getActor(req);
+  const store = await readStore();
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  res.json({
+    ...alerts,
+    webhookUrl: actor.role === 'supervisor' ? alerts.webhookUrl : maskWebhookUrl(alerts.webhookUrl),
+    isMasked: actor.role !== 'supervisor',
+  });
+}));
+
+app.patch('/api/alerts', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role !== 'supervisor') {
+    return res.status(403).json({ error: 'Supervisor authority is required to configure team alerts.' });
+  }
+  const parsed = alertsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid alert configuration', issues: parsed.error.flatten() });
+  }
+  const store = await readStore();
+  store.alerts = parsed.data;
+  logAudit(store, 'alerts_updated', 'alerts-config', {
+    enabled: parsed.data.enabled,
+    provider: parsed.data.provider,
+    actor: actor.name,
+    role: actor.role,
+  });
+  await writeStore(store);
+  res.json({ ...store.alerts, isMasked: false });
+}));
+
+app.post('/api/alerts/test', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role !== 'supervisor') {
+    return res.status(403).json({ error: 'Supervisor authority is required to send test alerts.' });
+  }
+  const store = await readStore();
+  const config = req.body?.webhookUrl ? { ...store.alerts, ...req.body } : store.alerts;
+  if (!config?.webhookUrl) {
+    return res.status(400).json({ error: 'Enter a webhook URL before testing alert delivery.' });
+  }
+  const result = await sendAlertNotification(config, 'test_alert', {
+    message: `Test notification triggered by ${actor.name}`,
+  }, true);
+  if (!result.sent) {
+    return res.status(502).json({ error: result.error || 'Alert destination rejected test notification.' });
+  }
+  logAudit(store, 'alert_test_sent', 'alerts-config', { provider: config.provider, actor: actor.name });
+  await writeStore(store);
+  res.json({ ok: true, status: result.status });
+}));
+
 // Shared Inquiry Intake Pipeline (UI + Webhooks)
 async function ingestInquiry(store, data, source = 'ui') {
   const now = new Date().toISOString();
@@ -205,6 +299,13 @@ async function ingestInquiry(store, data, source = 'ui') {
     status: inquiry.status,
     source,
   });
+
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  if (alerts.notifyOnEscalation && inquiry.status === 'pending_approval') {
+    await fireRuleAlert(store, 'escalation_required', inquiry);
+  } else if (alerts.notifyOnHighPriority && inquiry.classification.priority === 'high') {
+    await fireRuleAlert(store, 'high_priority_inquiry', inquiry);
+  }
 
   return inquiry;
 }
@@ -328,13 +429,16 @@ async function handleDecision(req, res, decision) {
 app.post('/api/approvals/:id/approve', wrap((req, res) => handleDecision(req, res, 'approved')));
 app.post('/api/approvals/:id/reject', wrap((req, res) => handleDecision(req, res, 'rejected')));
 
-async function dispatchInquiry(inquiry, now = new Date().toISOString()) {
+async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = null) {
   const delivery = await sendCustomerEmail(inquiry);
   inquiry.draft = delivery.renderedBody;
   inquiry.delivery = { provider: delivery.provider, messageId: delivery.messageId };
   inquiry.status = 'sent';
   inquiry.sentAt = now;
   inquiry.updatedAt = now;
+  if (store && (store.alerts || DEFAULT_ALERTS).notifyOnDispatch) {
+    await fireRuleAlert(store, 'response_dispatched', inquiry);
+  }
   return delivery;
 }
 
@@ -353,7 +457,7 @@ app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Only approved drafts can be delivered to customer' });
   }
 
-  const delivery = await dispatchInquiry(inquiry);
+  const delivery = await dispatchInquiry(inquiry, new Date().toISOString(), store);
 
   logAudit(store, 'response_sent', inquiry.id, {
     recipient: inquiry.email,
@@ -393,7 +497,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
     } else if (action === 'send' && inquiry.status === 'approved') {
-      await dispatchInquiry(inquiry, now);
+      await dispatchInquiry(inquiry, now, store);
       updatedIds.push(inquiry.id);
     }
   }

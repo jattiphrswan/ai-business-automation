@@ -21,6 +21,15 @@ export const DEFAULT_RULES = {
 
 export const DEFAULT_WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || 'fp_wh_dev_2026_flowpilot';
 
+export const DEFAULT_ALERTS = {
+  enabled: false,
+  provider: 'slack',
+  webhookUrl: '',
+  notifyOnHighPriority: true,
+  notifyOnEscalation: true,
+  notifyOnDispatch: false,
+};
+
 const TABLE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS contacts (
     id TEXT PRIMARY KEY,
@@ -87,7 +96,7 @@ function loadSeedData() {
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -137,6 +146,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     })),
     rules: { ...DEFAULT_RULES, ...(rulesJson ? JSON.parse(rulesJson) : {}) },
     webhookSecret: secretJson ? JSON.parse(secretJson) : DEFAULT_WEBHOOK_SECRET,
+    alerts: { ...DEFAULT_ALERTS, ...(alertsJson ? JSON.parse(alertsJson) : {}) },
   };
 }
 
@@ -197,6 +207,7 @@ async function createSqliteAdapter() {
       );
       upsert.run('rules', JSON.stringify({ ...DEFAULT_RULES, ...(store.rules || {}) }));
       upsert.run('webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET));
+      upsert.run('alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) }));
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -220,6 +231,7 @@ async function createSqliteAdapter() {
       const webhookRows = db.prepare('SELECT * FROM webhook_logs ORDER BY rowid ASC').all();
       const rulesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'rules'").get();
       const secretRow = db.prepare("SELECT value_json FROM settings WHERE key = 'webhookSecret'").get();
+      const alertsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'alerts'").get();
       return mapRowsToStore({
         contacts,
         inquiries,
@@ -227,6 +239,7 @@ async function createSqliteAdapter() {
         webhookRows,
         rulesJson: rulesRow?.value_json,
         secretJson: secretRow?.value_json,
+        alertsJson: alertsRow?.value_json,
       });
     },
     write: async (store) => write(store),
@@ -310,6 +323,10 @@ async function createPostgresAdapter(connectionString) {
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET)]
       );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) })]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -345,6 +362,7 @@ async function createPostgresAdapter(connectionString) {
         webhookRows: wRes.rows,
         rulesJson: settingsMap.rules,
         secretJson: settingsMap.webhookSecret,
+        alertsJson: settingsMap.alerts,
       });
     },
     write,

@@ -42,6 +42,7 @@ import {
   KeyRound,
   Play,
   Wand2,
+  BellRing,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -106,6 +107,25 @@ interface WebhookInfo {
   isMasked: boolean;
   recentLogs: WebhookLog[];
 }
+
+interface AlertsConfig {
+  enabled: boolean;
+  provider: 'slack' | 'discord' | 'custom';
+  webhookUrl: string;
+  notifyOnHighPriority: boolean;
+  notifyOnEscalation: boolean;
+  notifyOnDispatch: boolean;
+  isMasked?: boolean;
+}
+
+const DEFAULT_ALERTS: AlertsConfig = {
+  enabled: false,
+  provider: 'slack',
+  webhookUrl: '',
+  notifyOnHighPriority: true,
+  notifyOnEscalation: true,
+  notifyOnDispatch: false,
+};
 
 const DEFAULT_RULES: RulesConfig = {
   confidenceThreshold: 0.85,
@@ -211,6 +231,11 @@ function App() {
   const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
   const [savingRules, setSavingRules] = useState(false);
 
+  // Team Outbound Alerts state
+  const [alertsDraft, setAlertsDraft] = useState<AlertsConfig>(DEFAULT_ALERTS);
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [testingAlert, setTestingAlert] = useState(false);
+
   // Webhook Debugger state
   const [webhookInfo, setWebhookInfo] = useState<WebhookInfo>({
     endpoint: '/api/webhooks/incoming',
@@ -265,7 +290,7 @@ function App() {
     setLoading(true);
     const activeRole = roleOverride || currentRole;
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth] = await Promise.all([
+      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth, resAlerts] = await Promise.all([
         fetch(`${API}/api/inquiries`),
         fetch(`${API}/api/dashboard`),
         fetch(`${API}/api/contacts`),
@@ -273,6 +298,7 @@ function App() {
         fetch(`${API}/api/rules`),
         fetch(`${API}/api/webhooks`, { headers: { 'X-Actor-Role': activeRole } }),
         fetch(`${API}/api/health`),
+        fetch(`${API}/api/alerts`, { headers: { 'X-Actor-Role': activeRole } }),
       ]);
 
       if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
@@ -287,6 +313,7 @@ function App() {
         setRulesDraft(fetchedRules);
       }
       if (resWebhooks.ok) setWebhookInfo(await resWebhooks.json());
+      if (resAlerts.ok) setAlertsDraft(await resAlerts.json());
       if (resHealth.ok) {
         const healthData = await resHealth.json();
         if (healthData?.storage?.engine) setStorageEngine(healthData.storage.engine);
@@ -544,6 +571,70 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingDraft(false);
+    }
+  }
+
+  // Outbound Alerts Helpers
+  async function handleSaveAlerts() {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Only Supervisors can configure outbound team alerts.', type: 'error' });
+      return;
+    }
+    setSavingAlerts(true);
+    try {
+      const res = await fetch(`${API}/api/alerts`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({
+          enabled: alertsDraft.enabled,
+          provider: alertsDraft.provider,
+          webhookUrl: alertsDraft.webhookUrl,
+          notifyOnHighPriority: alertsDraft.notifyOnHighPriority,
+          notifyOnEscalation: alertsDraft.notifyOnEscalation,
+          notifyOnDispatch: alertsDraft.notifyOnDispatch,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save alert settings.');
+      setAlertsDraft(data);
+      setFeedback({ text: 'Outbound team alert settings saved.', type: 'success' });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingAlerts(false);
+    }
+  }
+
+  async function handleTestAlert() {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Only Supervisors can send test alerts.', type: 'error' });
+      return;
+    }
+    setTestingAlert(true);
+    try {
+      const res = await fetch(`${API}/api/alerts/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify({
+          provider: alertsDraft.provider,
+          webhookUrl: alertsDraft.webhookUrl,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Alert destination failed.');
+      setFeedback({ text: `Test alert delivered cleanly (HTTP ${data.status}).`, type: 'success' });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setTestingAlert(false);
     }
   }
 
@@ -1470,6 +1561,107 @@ function App() {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
+                  <div className="draft-title">
+                    <BellRing size={15} />
+                    <h3>Outbound Team Alerts (Slack / Discord / Webhook)</h3>
+                  </div>
+                  <div className="rules-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={testingAlert || currentRole !== 'supervisor' || !alertsDraft.webhookUrl.trim()}
+                      onClick={() => void handleTestAlert()}
+                    >
+                      <Play size={13} />
+                      <span>{testingAlert ? 'Testing...' : 'Test Alert'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary rules-save-btn"
+                      disabled={savingAlerts || currentRole !== 'supervisor'}
+                      onClick={() => void handleSaveAlerts()}
+                    >
+                      <Save size={13} />
+                      <span>{savingAlerts ? 'Saving...' : 'Save Alerts'}</span>
+                    </button>
+                  </div>
+                </div>
+                <p className="rule-desc">
+                  Automatically notify your operations channel when urgent inquiries escalate or emails dispatch.
+                </p>
+
+                <label className="rule-toggle">
+                  <input
+                    type="checkbox"
+                    disabled={currentRole !== 'supervisor'}
+                    checked={alertsDraft.enabled}
+                    onChange={(e) => setAlertsDraft({ ...alertsDraft, enabled: e.target.checked })}
+                  />
+                  <span>Enable outbound team notifications</span>
+                </label>
+
+                <div className="sla-inputs">
+                  <div className="form-group">
+                    <label htmlFor="alert-provider">Target Platform</label>
+                    <select
+                      id="alert-provider"
+                      disabled={currentRole !== 'supervisor'}
+                      value={alertsDraft.provider}
+                      onChange={(e) =>
+                        setAlertsDraft({ ...alertsDraft, provider: e.target.value as AlertsConfig['provider'] })
+                      }
+                    >
+                      <option value="slack">Slack Incoming Webhook</option>
+                      <option value="discord">Discord Webhook</option>
+                      <option value="custom">Generic JSON Webhook</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="alert-url">Destination Webhook URL</label>
+                    <input
+                      id="alert-url"
+                      type="url"
+                      disabled={currentRole !== 'supervisor'}
+                      placeholder="https://hooks.slack.com/services/..."
+                      value={alertsDraft.webhookUrl}
+                      onChange={(e) => setAlertsDraft({ ...alertsDraft, webhookUrl: e.target.value })}
+                    />
+                  </div>
+                </div>
+
+                <div className="category-toggle-chips">
+                  <label className="rule-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={currentRole !== 'supervisor'}
+                      checked={alertsDraft.notifyOnEscalation}
+                      onChange={(e) => setAlertsDraft({ ...alertsDraft, notifyOnEscalation: e.target.checked })}
+                    />
+                    <span>Approval Escalations</span>
+                  </label>
+                  <label className="rule-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={currentRole !== 'supervisor'}
+                      checked={alertsDraft.notifyOnHighPriority}
+                      onChange={(e) => setAlertsDraft({ ...alertsDraft, notifyOnHighPriority: e.target.checked })}
+                    />
+                    <span>High-Priority Intake</span>
+                  </label>
+                  <label className="rule-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={currentRole !== 'supervisor'}
+                      checked={alertsDraft.notifyOnDispatch}
+                      onChange={(e) => setAlertsDraft({ ...alertsDraft, notifyOnDispatch: e.target.checked })}
+                    />
+                    <span>Email Dispatches</span>
+                  </label>
                 </div>
               </div>
             </div>
