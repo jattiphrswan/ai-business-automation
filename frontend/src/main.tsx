@@ -233,6 +233,25 @@ interface ResponseTemplate {
   text: string;
 }
 
+interface SlaBreachItem {
+  id: string;
+  name: string;
+  email: string;
+  subject: string;
+  category: string;
+  priority: string;
+  status: string;
+  assignee: string;
+  overdueHours: number;
+}
+
+interface SlaSnapshot {
+  breachedCount: number;
+  atRiskCount: number;
+  breachedInquiries: SlaBreachItem[];
+  checkedAt?: string;
+}
+
 const DEFAULT_TEMPLATES: ResponseTemplate[] = [
   {
     id: 'refund',
@@ -273,6 +292,12 @@ function App() {
   const [templates, setTemplates] = useState<ResponseTemplate[]>(DEFAULT_TEMPLATES);
   const [newTemplate, setNewTemplate] = useState({ name: '', category: 'general', text: '' });
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [slaSnapshot, setSlaSnapshot] = useState<SlaSnapshot>({
+    breachedCount: 0,
+    atRiskCount: 0,
+    breachedInquiries: [],
+  });
+  const [scanningSla, setScanningSla] = useState(false);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
   const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'archived' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks'>('inquiries');
@@ -344,7 +369,7 @@ function App() {
     setLoading(true);
     const activeRole = roleOverride || currentRole;
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth, resAlerts, resTemplates] = await Promise.all([
+      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth, resAlerts, resTemplates, resSla] = await Promise.all([
         fetch(`${API}/api/inquiries`),
         fetch(`${API}/api/dashboard`),
         fetch(`${API}/api/contacts`),
@@ -354,6 +379,7 @@ function App() {
         fetch(`${API}/api/health`),
         fetch(`${API}/api/alerts`, { headers: { 'X-Actor-Role': activeRole } }),
         fetch(`${API}/api/templates`),
+        fetch(`${API}/api/sla/breaches`),
       ]);
 
       if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
@@ -370,6 +396,7 @@ function App() {
       if (resWebhooks.ok) setWebhookInfo(await resWebhooks.json());
       if (resAlerts.ok) setAlertsDraft(await resAlerts.json());
       if (resTemplates.ok) setTemplates(await resTemplates.json());
+      if (resSla.ok) setSlaSnapshot(await resSla.json());
       if (resHealth.ok) {
         const healthData = await resHealth.json();
         if (healthData?.storage?.engine) setStorageEngine(healthData.storage.engine);
@@ -627,6 +654,38 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingDraft(false);
+    }
+  }
+
+  // On-Demand SLA Breach Sweep
+  async function handleRunSlaScan() {
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot trigger SLA sweeps.', type: 'error' });
+      return;
+    }
+    setScanningSla(true);
+    try {
+      const res = await fetch(`${API}/api/sla/scan`, {
+        method: 'POST',
+        headers: { 'X-Actor-Role': currentRole },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'SLA sweep failed.');
+      setSlaSnapshot(data);
+      const alertMsg = data.alertDispatched
+        ? ' Team alert dispatched!'
+        : data.breachedCount > 0 && data.alertError
+        ? ` Alert warning: ${data.alertError}`
+        : '';
+      setFeedback({
+        text: `SLA scan complete: ${data.breachedCount} breached, ${data.atRiskCount} at risk.${alertMsg}`,
+        type: data.breachedCount > 0 ? 'error' : 'success',
+      });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setScanningSla(false);
     }
   }
 
@@ -1601,6 +1660,63 @@ function App() {
                   ))}
                 </div>
               </div>
+            </div>
+
+            <div className="card full-width" style={{ marginTop: 20 }}>
+              <div className="card-header space-between">
+                <div>
+                  <h2>SLA Breach Watchlist &amp; Alert Sweep</h2>
+                  <p>
+                    {slaSnapshot.breachedCount} overdue · {slaSnapshot.atRiskCount} nearing deadline
+                    {slaSnapshot.checkedAt ? ` · Last scanned ${new Date(slaSnapshot.checkedAt).toLocaleTimeString()}` : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary rules-save-btn"
+                  disabled={scanningSla || currentRole === 'auditor'}
+                  onClick={() => void handleRunSlaScan()}
+                >
+                  <Timer size={14} />
+                  <span>{scanningSla ? 'Scanning...' : 'Run SLA Scan & Notify'}</span>
+                </button>
+              </div>
+
+              {slaSnapshot.breachedInquiries.length === 0 ? (
+                <div className="empty-state">
+                  <CheckCircle2 size={32} />
+                  <p>All active tickets are currently within their SLA response windows.</p>
+                </div>
+              ) : (
+                <div className="sla-watchlist-list">
+                  {slaSnapshot.breachedInquiries.map((breach) => (
+                    <div className="sla-watch-item" key={breach.id}>
+                      <div className="sla-watch-meta">
+                        <strong>{breach.subject}</strong>
+                        <span>
+                          {breach.name} ({breach.email}) · Owner: {breach.assignee}
+                        </span>
+                        <div className="webhook-log-badges">
+                          <span className="sla-pill breached">Breached {breach.overdueHours}h</span>
+                          <span className="tag category">{breach.category}</span>
+                          <span className={`tag priority ${breach.priority}`}>{breach.priority} priority</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => {
+                          setActiveTab('inquiries');
+                          setExpandedId(breach.id);
+                          setSearchQuery(breach.email);
+                        }}
+                      >
+                        Open Ticket →
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         ) : activeTab === 'audit' ? (

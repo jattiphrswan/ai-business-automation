@@ -296,6 +296,88 @@ app.post('/api/alerts/test', wrap(async (req, res) => {
   res.json({ ok: true, status: result.status });
 }));
 
+// SLA Breach Detection & On-Demand Sweep
+function computeSlaSnapshot(store) {
+  const rules = store.rules || DEFAULT_RULES;
+  const nowMs = Date.now();
+  const breachedInquiries = [];
+  let atRiskCount = 0;
+
+  for (const item of store.inquiries) {
+    if (item.archivedAt || item.status === 'sent' || item.status === 'rejected') continue;
+    const targetHours =
+      item.slaTargetHours ||
+      (item.classification?.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours);
+    const createdMs = new Date(item.createdAt).getTime();
+    const deadlineMs = item.slaDeadline ? new Date(item.slaDeadline).getTime() : createdMs + targetHours * 3600 * 1000;
+    const remainingMs = deadlineMs - nowMs;
+
+    if (remainingMs <= 0) {
+      const overdueHours = Math.max(1, Math.ceil(Math.abs(remainingMs) / (3600 * 1000)));
+      breachedInquiries.push({
+        id: item.id,
+        name: item.name,
+        email: item.email,
+        subject: item.subject,
+        category: item.classification?.category || 'general',
+        priority: item.classification?.priority || 'normal',
+        status: item.status,
+        assignee: item.assignee || 'Unassigned',
+        overdueHours,
+      });
+    } else if (remainingMs <= targetHours * 3600 * 1000 * 0.25) {
+      atRiskCount++;
+    }
+  }
+
+  return {
+    breachedCount: breachedInquiries.length,
+    atRiskCount,
+    breachedInquiries,
+    checkedAt: new Date(nowMs).toISOString(),
+  };
+}
+
+app.get('/api/sla/breaches', wrap(async (_req, res) => {
+  const store = await readStore();
+  res.json(computeSlaSnapshot(store));
+}));
+
+app.post('/api/sla/scan', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot trigger SLA sweeps.' });
+  }
+
+  const store = await readStore();
+  const snapshot = computeSlaSnapshot(store);
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  let alertDispatched = false;
+  let alertError = null;
+
+  if (snapshot.breachedCount > 0 && alerts.enabled && alerts.webhookUrl) {
+    const top = snapshot.breachedInquiries[0];
+    const result = await sendAlertNotification(alerts, 'sla_breach_alert', {
+      message: `${snapshot.breachedCount} active ticket(s) breached SLA (${snapshot.atRiskCount} at risk). Oldest: "${top.subject}" (${top.overdueHours}h overdue, owner: ${top.assignee}).`,
+      breachedCount: snapshot.breachedCount,
+      atRiskCount: snapshot.atRiskCount,
+    });
+    alertDispatched = Boolean(result.sent);
+    if (result.error) alertError = result.error;
+  }
+
+  logAudit(store, 'sla_breach_scan', 'sla-monitor', {
+    breachedCount: snapshot.breachedCount,
+    atRiskCount: snapshot.atRiskCount,
+    alertDispatched,
+    actor: actor.name,
+    role: actor.role,
+  });
+  await writeStore(store);
+
+  res.json({ ...snapshot, alertDispatched, ...(alertError ? { alertError } : {}) });
+}));
+
 // Shared Inquiry Intake Pipeline (UI + Webhooks)
 async function ingestInquiry(store, data, source = 'ui') {
   const now = new Date().toISOString();

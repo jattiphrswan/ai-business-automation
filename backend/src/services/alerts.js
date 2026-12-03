@@ -9,6 +9,7 @@ export function formatAlertPayload(provider, eventType, details) {
     escalation_required: '⚠️ FlowPilot Escalation Required',
     high_priority_inquiry: '🚨 High-Priority Customer Inquiry',
     response_dispatched: '✉️ Customer Response Dispatched',
+    sla_breach_alert: '⏰ FlowPilot SLA Breach Alert',
     test_alert: '🔔 FlowPilot Test Alert',
   };
 

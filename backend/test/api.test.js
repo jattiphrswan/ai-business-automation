@@ -1,6 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -303,5 +304,54 @@ describe('FlowPilot Backend Integration Suite', () => {
     const supDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', { 'x-actor-role': 'supervisor' });
     assert.equal(supDelete.status, 200);
     assert.equal(supDelete.data.some((t) => t.id === createdItem.id), false);
+  });
+
+  it('detects SLA breaches and dispatches sweep alert when overdue tickets exist', async () => {
+    const overdue = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'Overdue Client', email: 'sla@test.io', subject: 'Urgent production timeout', message: 'Production gateway outage urgent asap.',
+    });
+    assert.equal(overdue.status, 201);
+
+    // Backdate sla_deadline directly in SQLite to simulate a breached ticket
+    const db = new DatabaseSync(tmpDb);
+    const pastDeadline = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+    db.prepare('UPDATE inquiries SET sla_deadline = ? WHERE id = ?').run(pastDeadline, overdue.data.id);
+    db.close();
+
+    const breaches = await api('/api/sla/breaches');
+    assert.equal(breaches.status, 200);
+    assert.ok(breaches.data.breachedCount >= 1);
+    assert.ok(breaches.data.breachedInquiries.some((x) => x.id === overdue.data.id));
+
+    const auditorScan = await api('/api/sla/scan', 'POST', { 'x-actor-role': 'auditor' });
+    assert.equal(auditorScan.status, 403);
+
+    const received = [];
+    const receiver = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        received.push(JSON.parse(body));
+        res.writeHead(200);
+        res.end('ok');
+      });
+    });
+    await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const { port } = receiver.address();
+
+    try {
+      await api('/api/alerts', 'PATCH', { 'x-actor-role': 'supervisor' }, {
+        enabled: true, provider: 'slack', webhookUrl: `http://127.0.0.1:${port}/sla`,
+        notifyOnHighPriority: true, notifyOnEscalation: true, notifyOnDispatch: false,
+      });
+
+      const scan = await api('/api/sla/scan', 'POST', { 'x-actor-role': 'supervisor' });
+      assert.equal(scan.status, 200);
+      assert.equal(scan.data.alertDispatched, true);
+      assert.equal(received.length, 1);
+      assert.match(received[0].text, /FlowPilot SLA Breach Alert/);
+    } finally {
+      await new Promise((resolve) => receiver.close(resolve));
+    }
   });
 });

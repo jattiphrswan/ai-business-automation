@@ -2361,6 +2361,45 @@ button, input, textarea, select {
   overflow-wrap: anywhere;
 }
 
+/* SLA Breach Watchlist */
+.sla-watchlist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sla-watch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--danger-border);
+  background: #fffafa;
+}
+
+.sla-watch-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.sla-watch-meta strong {
+  font-size: 0.92rem;
+  color: var(--text-main);
+  overflow-wrap: anywhere;
+}
+
+.sla-watch-meta > span {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .webhook-log-error {
   font-size: 0.8rem;
   color: #b91c1c;
