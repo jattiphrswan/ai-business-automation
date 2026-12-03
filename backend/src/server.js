@@ -81,6 +81,12 @@ const noteSchema = z.object({
   text: z.string().trim().min(2, 'Note must be at least 2 characters').max(1000),
 });
 
+const templateSchema = z.object({
+  name: z.string().trim().min(2, 'Template name is required').max(60),
+  category: z.enum(['billing', 'sales', 'support', 'account', 'general']).default('general'),
+  text: z.string().trim().min(10, 'Template body must be at least 10 characters').max(4000),
+});
+
 const rulesSchema = z.object({
   confidenceThreshold: z.number().min(0.5).max(0.99),
   autoApproveLowRisk: z.boolean(),
@@ -150,6 +156,40 @@ app.get('/api/approvals', wrap(async (_req, res) => {
 }));
 app.get('/api/audit', wrap(async (_req, res) => res.json((await readStore()).audit)));
 app.get('/api/rules', wrap(async (_req, res) => res.json((await readStore()).rules)));
+app.get('/api/templates', wrap(async (_req, res) => res.json((await readStore()).templates)));
+
+// Quick Response Templates Manager
+app.post('/api/templates', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot create templates.' });
+  }
+  const parsed = templateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid template fields', issues: parsed.error.flatten() });
+  }
+  const store = await readStore();
+  const created = { id: crypto.randomUUID(), ...parsed.data };
+  store.templates = [created, ...(store.templates || [])];
+  logAudit(store, 'template_created', created.id, { name: created.name, category: created.category, actor: actor.name, role: actor.role });
+  await writeStore(store);
+  res.status(201).json(store.templates);
+}));
+
+app.delete('/api/templates/:id', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role !== 'supervisor') {
+    return res.status(403).json({ error: 'Supervisor authority is required to delete response templates.' });
+  }
+  const store = await readStore();
+  const exists = (store.templates || []).some((t) => t.id === req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Template not found' });
+
+  store.templates = store.templates.filter((t) => t.id !== req.params.id);
+  logAudit(store, 'template_deleted', req.params.id, { actor: actor.name, role: actor.role });
+  await writeStore(store);
+  res.json(store.templates);
+}));
 
 // Update Automation Rules & SLA Thresholds (Supervisor only)
 app.patch('/api/rules', wrap(async (req, res) => {

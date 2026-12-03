@@ -279,4 +279,29 @@ describe('FlowPilot Backend Integration Suite', () => {
     const afterRestoreDash = await api('/api/dashboard');
     assert.equal(afterRestoreDash.data.total, beforeDash.data.total);
   });
+
+  it('creates and deletes custom quick response templates with RBAC enforcement', async () => {
+    const initial = await api('/api/templates');
+    assert.equal(initial.status, 200);
+    assert.ok(initial.data.length >= 5);
+
+    const auditorCreate = await api('/api/templates', 'POST', { 'x-actor-role': 'auditor' }, {
+      name: 'Blocked', category: 'general', text: 'Auditors cannot create templates.',
+    });
+    assert.equal(auditorCreate.status, 403);
+
+    const agentCreated = await api('/api/templates', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'SSO Help', category: 'account', text: 'Hi {{name}}, please share your IdP metadata XML.',
+    });
+    assert.equal(agentCreated.status, 201);
+    const createdItem = agentCreated.data.find((t) => t.name === 'SSO Help');
+    assert.ok(createdItem);
+
+    const agentDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', { 'x-actor-role': 'agent' });
+    assert.equal(agentDelete.status, 403);
+
+    const supDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', { 'x-actor-role': 'supervisor' });
+    assert.equal(supDelete.status, 200);
+    assert.equal(supDelete.data.some((t) => t.id === createdItem.id), false);
+  });
 });

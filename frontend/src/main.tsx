@@ -47,6 +47,7 @@ import {
   UserPlus,
   Archive,
   ArchiveRestore,
+  Trash2,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -225,31 +226,42 @@ const SIMULATED_EVENTS = [
   },
 ];
 
-// Quick Response Templates
-const RESPONSE_TEMPLATES = [
+interface ResponseTemplate {
+  id: string;
+  name: string;
+  category?: string;
+  text: string;
+}
+
+const DEFAULT_TEMPLATES: ResponseTemplate[] = [
   {
     id: 'refund',
     name: '💳 Refund Approved',
+    category: 'billing',
     text: 'We have processed your request and approved a full refund. The funds will reflect in your account within 3–5 business days.',
   },
   {
     id: 'more_info',
     name: '🔍 Request Details',
-    text: 'Could you please reply with your account number, transaction ID, or a screenshot so we can investigate this thoroughly?',
+    category: 'general',
+    text: 'Could you please reply with your account number, transaction ID, or a screenshot so we can investigate "{{subject}}" [Ref #{{refId}}] thoroughly?',
   },
   {
     id: 'escalate',
     name: '🛠️ Senior Escalation',
+    category: 'support',
     text: 'Your request has been escalated to our senior operations team. We are actively investigating and will follow up shortly.',
   },
   {
     id: 'meeting',
     name: '📅 Schedule Call',
+    category: 'sales',
     text: "We'd be glad to discuss tailored options with you directly. You can pick a 15-minute slot that fits your schedule here: https://cal.example.com/flowpilot",
   },
   {
     id: 'resolved',
     name: '✅ Issue Resolved',
+    category: 'general',
     text: 'Everything has now been resolved on our end. Please verify when convenient and feel free to reach out if you have any other questions!',
   },
 ];
@@ -258,6 +270,9 @@ function App() {
   const [inquiries, setInquiries] = useState<Inquiry[]>([]);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [templates, setTemplates] = useState<ResponseTemplate[]>(DEFAULT_TEMPLATES);
+  const [newTemplate, setNewTemplate] = useState({ name: '', category: 'general', text: '' });
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
   const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'archived' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks'>('inquiries');
@@ -329,7 +344,7 @@ function App() {
     setLoading(true);
     const activeRole = roleOverride || currentRole;
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth, resAlerts] = await Promise.all([
+      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth, resAlerts, resTemplates] = await Promise.all([
         fetch(`${API}/api/inquiries`),
         fetch(`${API}/api/dashboard`),
         fetch(`${API}/api/contacts`),
@@ -338,6 +353,7 @@ function App() {
         fetch(`${API}/api/webhooks`, { headers: { 'X-Actor-Role': activeRole } }),
         fetch(`${API}/api/health`),
         fetch(`${API}/api/alerts`, { headers: { 'X-Actor-Role': activeRole } }),
+        fetch(`${API}/api/templates`),
       ]);
 
       if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
@@ -353,6 +369,7 @@ function App() {
       }
       if (resWebhooks.ok) setWebhookInfo(await resWebhooks.json());
       if (resAlerts.ok) setAlertsDraft(await resAlerts.json());
+      if (resTemplates.ok) setTemplates(await resTemplates.json());
       if (resHealth.ok) {
         const healthData = await resHealth.json();
         if (healthData?.storage?.engine) setStorageEngine(healthData.storage.engine);
@@ -910,6 +927,56 @@ function App() {
         type: 'success',
       });
       setSelectedIds((prev) => prev.filter((item) => item !== id));
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  // Quick Response Templates CRUD
+  async function handleCreateTemplate(e: React.FormEvent) {
+    e.preventDefault();
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot create templates.', type: 'error' });
+      return;
+    }
+    setSavingTemplate(true);
+    try {
+      const res = await fetch(`${API}/api/templates`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify(newTemplate),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not create template.');
+      setTemplates(data);
+      setNewTemplate({ name: '', category: 'general', text: '' });
+      setFeedback({ text: 'Quick response template saved for the whole team.', type: 'success' });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingTemplate(false);
+    }
+  }
+
+  async function handleDeleteTemplate(id: string) {
+    if (currentRole !== 'supervisor') {
+      setFeedback({ text: 'Only Supervisors can delete team templates.', type: 'error' });
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/templates/${id}`, {
+        method: 'DELETE',
+        headers: { 'X-Actor-Role': currentRole },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not delete template.');
+      setTemplates(data);
+      setFeedback({ text: 'Response template removed.', type: 'success' });
       await fetchData(false, currentRole);
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
@@ -1865,6 +1932,93 @@ function App() {
                   </label>
                 </div>
               </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
+                  <div className="draft-title">
+                    <BookOpen size={15} />
+                    <h3>Team Quick Response Templates</h3>
+                  </div>
+                  <span className="rule-value-pill">{templates.length} Active</span>
+                </div>
+                <p className="rule-desc">
+                  Create reusable snippets supporting <code>{'{{name}}'}</code>, <code>{'{{subject}}'}</code>, <code>{'{{category}}'}</code>, and <code>{'{{refId}}'}</code> placeholders.
+                </p>
+
+                {currentRole !== 'auditor' && (
+                  <form onSubmit={handleCreateTemplate} className="template-create-form">
+                    <div className="sla-inputs">
+                      <div className="form-group">
+                        <label htmlFor="tmpl-name">Template Label</label>
+                        <input
+                          id="tmpl-name"
+                          required
+                          minLength={2}
+                          maxLength={60}
+                          placeholder="e.g. 🔐 SSO Setup Guide"
+                          value={newTemplate.name}
+                          onChange={(e) => setNewTemplate({ ...newTemplate, name: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="tmpl-cat">Category Tag</label>
+                        <select
+                          id="tmpl-cat"
+                          value={newTemplate.category}
+                          onChange={(e) => setNewTemplate({ ...newTemplate, category: e.target.value })}
+                        >
+                          {ALL_CATEGORIES.map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat.toUpperCase()}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="tmpl-body">Response Body</label>
+                      <textarea
+                        id="tmpl-body"
+                        required
+                        minLength={10}
+                        rows={2}
+                        placeholder="Thanks for reaching out about {{subject}}! Here are the next steps for {{name}}..."
+                        value={newTemplate.text}
+                        onChange={(e) => setNewTemplate({ ...newTemplate, text: e.target.value })}
+                      />
+                    </div>
+                    <button type="submit" className="btn-primary rules-save-btn" disabled={savingTemplate}>
+                      <Save size={13} />
+                      <span>{savingTemplate ? 'Adding...' : 'Add Team Template'}</span>
+                    </button>
+                  </form>
+                )}
+
+                <div className="templates-list">
+                  {templates.map((tmpl) => (
+                    <div className="template-row" key={tmpl.id}>
+                      <div className="template-row-main">
+                        <div className="template-row-head">
+                          <strong>{tmpl.name}</strong>
+                          <span className="tag category">{tmpl.category || 'general'}</span>
+                        </div>
+                        <p>{tmpl.text}</p>
+                      </div>
+                      {currentRole === 'supervisor' && (
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          onClick={() => void handleDeleteTemplate(tmpl.id)}
+                          title="Delete template"
+                        >
+                          <Trash2 size={13} />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           </section>
         ) : activeTab === 'webhooks' ? (
@@ -2424,7 +2578,7 @@ function App() {
                                         <span>Quick Templates:</span>
                                       </div>
                                       <div className="template-chips">
-                                        {RESPONSE_TEMPLATES.map((tmpl) => (
+                                        {templates.map((tmpl) => (
                                           <button
                                             key={tmpl.id}
                                             type="button"

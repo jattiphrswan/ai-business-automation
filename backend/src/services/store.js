@@ -38,6 +38,39 @@ export const DEFAULT_ALERTS = {
   notifyOnDispatch: false,
 };
 
+export const DEFAULT_TEMPLATES = [
+  {
+    id: 'refund',
+    name: '💳 Refund Approved',
+    category: 'billing',
+    text: 'We have processed your request regarding "{{subject}}" and approved a full refund. The funds will reflect in your account within 3–5 business days.',
+  },
+  {
+    id: 'more_info',
+    name: '🔍 Request Details',
+    category: 'general',
+    text: 'Could you please reply with your account number, transaction ID, or a screenshot so we can investigate "{{subject}}" [Ref #{{refId}}] thoroughly?',
+  },
+  {
+    id: 'escalate',
+    name: '🛠️ Senior Escalation',
+    category: 'support',
+    text: 'Your request has been escalated to our senior operations team. We are actively investigating and will follow up shortly.',
+  },
+  {
+    id: 'meeting',
+    name: '📅 Schedule Call',
+    category: 'sales',
+    text: "We'd be glad to discuss tailored options with you directly. You can pick a 15-minute slot that fits your schedule here: https://cal.example.com/flowpilot",
+  },
+  {
+    id: 'resolved',
+    name: '✅ Issue Resolved',
+    category: 'general',
+    text: 'Everything has now been resolved on our end for "{{subject}}". Please verify when convenient and feel free to reach out if you have any other questions!',
+  },
+];
+
 const TABLE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS contacts (
     id TEXT PRIMARY KEY,
@@ -115,7 +148,7 @@ function loadSeedData() {
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -169,6 +202,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     rules: mergeRules(rulesJson),
     webhookSecret: secretJson ? JSON.parse(secretJson) : DEFAULT_WEBHOOK_SECRET,
     alerts: { ...DEFAULT_ALERTS, ...(alertsJson ? JSON.parse(alertsJson) : {}) },
+    templates: templatesJson ? JSON.parse(templatesJson) : [...DEFAULT_TEMPLATES],
   };
 }
 
@@ -234,6 +268,7 @@ async function createSqliteAdapter() {
       upsert.run('rules', JSON.stringify({ ...DEFAULT_RULES, ...(store.rules || {}) }));
       upsert.run('webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET));
       upsert.run('alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) }));
+      upsert.run('templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES));
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -258,6 +293,7 @@ async function createSqliteAdapter() {
       const rulesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'rules'").get();
       const secretRow = db.prepare("SELECT value_json FROM settings WHERE key = 'webhookSecret'").get();
       const alertsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'alerts'").get();
+      const templatesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'templates'").get();
       return mapRowsToStore({
         contacts,
         inquiries,
@@ -266,6 +302,7 @@ async function createSqliteAdapter() {
         rulesJson: rulesRow?.value_json,
         secretJson: secretRow?.value_json,
         alertsJson: alertsRow?.value_json,
+        templatesJson: templatesRow?.value_json,
       });
     },
     write: async (store) => write(store),
@@ -360,6 +397,10 @@ async function createPostgresAdapter(connectionString) {
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) })]
       );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES)]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -396,6 +437,7 @@ async function createPostgresAdapter(connectionString) {
         rulesJson: settingsMap.rules,
         secretJson: settingsMap.webhookSecret,
         alertsJson: settingsMap.alerts,
+        templatesJson: settingsMap.templates,
       });
     },
     write,
