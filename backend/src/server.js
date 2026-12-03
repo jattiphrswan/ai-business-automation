@@ -87,6 +87,12 @@ const templateSchema = z.object({
   text: z.string().trim().min(10, 'Template body must be at least 10 characters').max(4000),
 });
 
+const contactUpdateSchema = z.object({
+  tier: z.enum(['standard', 'enterprise', 'vip']),
+  company: z.string().trim().max(120).optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+
 const rulesSchema = z.object({
   confidenceThreshold: z.number().min(0.5).max(0.99),
   autoApproveLowRisk: z.boolean(),
@@ -150,6 +156,41 @@ app.get('/api/dashboard', wrap(async (_req, res) => {
 // Inquiries & Contacts & Audit
 app.get('/api/inquiries', wrap(async (_req, res) => res.json((await readStore()).inquiries)));
 app.get('/api/contacts', wrap(async (_req, res) => res.json((await readStore()).contacts)));
+
+// Update CRM Contact Tier, Company & Notes
+app.patch('/api/contacts/:id', wrap(async (req, res) => {
+  const actor = getActor(req);
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Auditors have read-only access and cannot modify CRM contacts.' });
+  }
+  const parsed = contactUpdateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid contact profile', issues: parsed.error.flatten() });
+  }
+  const store = await readStore();
+  const contact = store.contacts.find((c) => c.id === req.params.id);
+  if (!contact) return res.status(404).json({ error: 'Contact not found' });
+
+  contact.tier = parsed.data.tier;
+  if (parsed.data.company !== undefined) {
+    if (parsed.data.company) contact.company = parsed.data.company;
+    else delete contact.company;
+  }
+  if (parsed.data.notes !== undefined) {
+    if (parsed.data.notes) contact.notes = parsed.data.notes;
+    else delete contact.notes;
+  }
+  contact.updatedAt = new Date().toISOString();
+
+  logAudit(store, 'contact_updated', contact.id, {
+    email: contact.email,
+    tier: contact.tier,
+    actor: actor.name,
+    role: actor.role,
+  });
+  await writeStore(store);
+  res.json(contact);
+}));
 app.get('/api/approvals', wrap(async (_req, res) => {
   const store = await readStore();
   res.json(store.inquiries.filter((item) => !item.archivedAt && item.status === 'pending_approval'));
@@ -384,7 +425,14 @@ async function ingestInquiry(store, data, source = 'ui') {
 
   let contact = store.contacts.find((c) => c.email.toLowerCase() === data.email.toLowerCase());
   if (!contact) {
-    contact = { id: crypto.randomUUID(), name: data.name, email: data.email, createdAt: now, updatedAt: now };
+    contact = {
+      id: crypto.randomUUID(),
+      name: data.name,
+      email: data.email,
+      tier: 'standard',
+      createdAt: now,
+      updatedAt: now,
+    };
     store.contacts.unshift(contact);
   } else {
     contact.name = data.name;
@@ -393,9 +441,11 @@ async function ingestInquiry(store, data, source = 'ui') {
 
   const aiResult = await analyzeAndDraft(data.name, data.subject, data.message);
   const rules = store.rules || DEFAULT_RULES;
+  const isVip = contact.tier === 'vip';
   const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
   const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
-  const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence);
+  const effectivePriority = isVip ? 'high' : aiResult.priority;
+  const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence || isVip);
 
   let status = 'draft_ready';
   if (requiresApproval) {
@@ -404,7 +454,7 @@ async function ingestInquiry(store, data, source = 'ui') {
     status = 'approved';
   }
 
-  const slaTargetHours = aiResult.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  const slaTargetHours = effectivePriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
   const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
   const autoAssignee = rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '';
 
@@ -414,7 +464,7 @@ async function ingestInquiry(store, data, source = 'ui') {
     contactId: contact.id,
     classification: {
       category: aiResult.category,
-      priority: aiResult.priority,
+      priority: effectivePriority,
       requiresApproval,
       sentiment: aiResult.sentiment,
       confidence: aiResult.confidence,
@@ -434,11 +484,12 @@ async function ingestInquiry(store, data, source = 'ui') {
 
   logAudit(store, 'inquiry_created', inquiry.id, {
     category: aiResult.category,
-    priority: aiResult.priority,
+    priority: effectivePriority,
     channel: inquiry.channel,
     method: aiResult.method,
     status: inquiry.status,
     ...(autoAssignee ? { autoAssignee } : {}),
+    ...(isVip ? { vipContact: true } : {}),
     source,
   });
 

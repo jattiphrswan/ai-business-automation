@@ -76,6 +76,9 @@ const TABLE_SCHEMA_SQL = `
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     email TEXT NOT NULL,
+    tier TEXT DEFAULT 'standard',
+    company TEXT,
+    notes TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -154,6 +157,9 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
       id: row.id,
       name: row.name,
       email: row.email,
+      tier: row.tier || 'standard',
+      ...(row.company ? { company: row.company } : {}),
+      ...(row.notes ? { notes: row.notes } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     })),
@@ -217,13 +223,24 @@ async function createSqliteAdapter() {
     if (!cols.has(col)) db.exec(`ALTER TABLE inquiries ADD COLUMN ${col} ${def};`);
   }
 
+  const contactCols = new Set(db.prepare('PRAGMA table_info(contacts)').all().map((c) => c.name));
+  for (const [col, def] of [['tier', "TEXT DEFAULT 'standard'"], ['company', 'TEXT'], ['notes', 'TEXT']]) {
+    if (!contactCols.has(col)) db.exec(`ALTER TABLE contacts ADD COLUMN ${col} ${def};`);
+  }
+
   function write(store) {
     db.exec('BEGIN');
     try {
       db.exec('DELETE FROM contacts; DELETE FROM inquiries; DELETE FROM audit_logs; DELETE FROM webhook_logs;');
 
-      const insContact = db.prepare('INSERT INTO contacts (id, name, email, created_at, updated_at) VALUES (?, ?, ?, ?, ?)');
-      for (const c of store.contacts) insContact.run(c.id, c.name, c.email, c.createdAt, c.updatedAt);
+      const insContact = db.prepare(
+        'INSERT INTO contacts (id, name, email, tier, company, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      );
+      for (const c of store.contacts) {
+        insContact.run(
+          c.id, c.name, c.email, c.tier || 'standard', c.company || null, c.notes || null, c.createdAt, c.updatedAt
+        );
+      }
 
       const insInquiry = db.prepare(`
         INSERT INTO inquiries (
@@ -322,6 +339,9 @@ async function createPostgresAdapter(connectionString) {
   // Use serial order columns so array ordering matches insertion order reliably across queries
   await pool.query(`
     ALTER TABLE contacts ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS tier TEXT DEFAULT 'standard';
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS company TEXT;
+    ALTER TABLE contacts ADD COLUMN IF NOT EXISTS notes TEXT;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS delivery_json TEXT;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS assignee TEXT;
@@ -339,8 +359,8 @@ async function createPostgresAdapter(connectionString) {
 
       for (const c of store.contacts) {
         await client.query(
-          'INSERT INTO contacts (id, name, email, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)',
-          [c.id, c.name, c.email, c.createdAt, c.updatedAt]
+          'INSERT INTO contacts (id, name, email, tier, company, notes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+          [c.id, c.name, c.email, c.tier || 'standard', c.company || null, c.notes || null, c.createdAt, c.updatedAt]
         );
       }
 

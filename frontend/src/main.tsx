@@ -48,6 +48,7 @@ import {
   Archive,
   ArchiveRestore,
   Trash2,
+  Crown,
 } from 'lucide-react';
 import './styles/app.css';
 
@@ -171,10 +172,15 @@ const DEFAULT_RULES: RulesConfig = {
 
 const ALL_CATEGORIES = ['billing', 'sales', 'support', 'account', 'general'];
 
+type ContactTier = 'standard' | 'enterprise' | 'vip';
+
 interface Contact {
   id: string;
   name: string;
   email: string;
+  tier?: ContactTier;
+  company?: string;
+  notes?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -356,6 +362,17 @@ function App() {
   // Team Assignment & Internal Notes state
   const [noteTextById, setNoteTextById] = useState<Record<string, string>>({});
   const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+
+  // CRM Search & Contact Profile Editor state
+  const [contactSearch, setContactSearch] = useState('');
+  const [contactTierFilter, setContactTierFilter] = useState<string>('all');
+  const [editingContactId, setEditingContactId] = useState<string | null>(null);
+  const [contactDraft, setContactDraft] = useState<{ tier: ContactTier; company: string; notes: string }>({
+    tier: 'standard',
+    company: '',
+    notes: '',
+  });
+  const [savingContact, setSavingContact] = useState(false);
 
   // Draft editing & AI regenerate state
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
@@ -992,6 +1009,47 @@ function App() {
     }
   }
 
+  // CRM Contact Profile Update
+  function startEditingContact(c: Contact) {
+    if (currentRole === 'auditor') {
+      setFeedback({ text: 'Auditor role is read-only and cannot edit CRM contacts.', type: 'error' });
+      return;
+    }
+    setEditingContactId(c.id);
+    setContactDraft({
+      tier: c.tier || 'standard',
+      company: c.company || '',
+      notes: c.notes || '',
+    });
+  }
+
+  async function handleSaveContact(id: string) {
+    if (currentRole === 'auditor') return;
+    setSavingContact(true);
+    try {
+      const res = await fetch(`${API}/api/contacts/${id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Actor-Role': currentRole,
+        },
+        body: JSON.stringify(contactDraft),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update CRM profile.');
+      setEditingContactId(null);
+      setFeedback({
+        text: `Updated ${data.name} (${(data.tier || 'standard').toUpperCase()} tier).`,
+        type: 'success',
+      });
+      await fetchData(false, currentRole);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingContact(false);
+    }
+  }
+
   // Quick Response Templates CRUD
   async function handleCreateTemplate(e: React.FormEvent) {
     e.preventDefault();
@@ -1545,36 +1603,155 @@ function App() {
             <div className="card-header space-between">
               <div>
                 <h2>CRM Customer Directory</h2>
-                <p>Contacts automatically synchronized and deduplicated from customer inquiries.</p>
+                <p>Manage customer tiers (VIP tickets auto-escalate to high priority), companies, and notes.</p>
+              </div>
+            </div>
+
+            <div className="filter-toolbar" style={{ marginBottom: 16 }}>
+              <div className="search-box">
+                <Search size={15} />
+                <input
+                  type="text"
+                  placeholder="Search contacts by name, email, or company..."
+                  value={contactSearch}
+                  onChange={(e) => setContactSearch(e.target.value)}
+                />
+                {contactSearch && (
+                  <button className="search-clear" onClick={() => setContactSearch('')}>
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+              <div className="chip-group">
+                <span className="chip-label">Tier:</span>
+                {['all', 'vip', 'enterprise', 'standard'].map((t) => (
+                  <button
+                    key={t}
+                    className={`chip ${contactTierFilter === t ? 'active' : ''}`}
+                    onClick={() => setContactTierFilter(t)}
+                  >
+                    {t}
+                  </button>
+                ))}
               </div>
             </div>
 
             <div className="contacts-grid">
-              {contacts.map((c) => {
-                const count = inquiries.filter((inq) => inq.email.toLowerCase() === c.email.toLowerCase()).length;
-                return (
-                  <div className="contact-card" key={c.id}>
-                    <div className="contact-avatar">{c.name.slice(0, 2).toUpperCase()}</div>
-                    <div className="contact-details">
-                      <h4>{c.name}</h4>
-                      <span className="contact-email">{c.email}</span>
-                      <div className="contact-meta">
-                        <span>{count} {count === 1 ? 'inquiry' : 'inquiries'}</span>
-                        <span>Added {new Date(c.createdAt).toLocaleDateString()}</span>
+              {contacts
+                .filter((c) => {
+                  const tier = c.tier || 'standard';
+                  if (contactTierFilter !== 'all' && tier !== contactTierFilter) return false;
+                  if (contactSearch.trim()) {
+                    const q = contactSearch.toLowerCase().trim();
+                    return (
+                      c.name.toLowerCase().includes(q) ||
+                      c.email.toLowerCase().includes(q) ||
+                      (c.company || '').toLowerCase().includes(q)
+                    );
+                  }
+                  return true;
+                })
+                .map((c) => {
+                  const count = inquiries.filter((inq) => inq.email.toLowerCase() === c.email.toLowerCase()).length;
+                  const tier = c.tier || 'standard';
+                  const isEditingProfile = editingContactId === c.id;
+                  return (
+                    <div className="contact-card" key={c.id}>
+                      <div className="contact-avatar">{c.name.slice(0, 2).toUpperCase()}</div>
+                      <div className="contact-details">
+                        <div className="contact-head-row">
+                          <h4>{c.name}</h4>
+                          <span className={`tier-pill ${tier}`}>
+                            {tier === 'vip' && <Crown size={11} />}
+                            <span>{tier.toUpperCase()}</span>
+                          </span>
+                        </div>
+                        <span className="contact-email">{c.email}</span>
+                        {c.company && <span className="contact-company">{c.company}</span>}
+                        {c.notes && <p className="contact-note-preview">{c.notes}</p>}
+                        <div className="contact-meta">
+                          <span>{count} {count === 1 ? 'inquiry' : 'inquiries'}</span>
+                          <span>Added {new Date(c.createdAt).toLocaleDateString()}</span>
+                        </div>
                       </div>
+
+                      {isEditingProfile ? (
+                        <div className="contact-editor">
+                          <div className="form-group">
+                            <label htmlFor={`tier-${c.id}`}>Account Tier</label>
+                            <select
+                              id={`tier-${c.id}`}
+                              value={contactDraft.tier}
+                              onChange={(e) => setContactDraft({ ...contactDraft, tier: e.target.value as ContactTier })}
+                            >
+                              <option value="standard">Standard</option>
+                              <option value="enterprise">Enterprise</option>
+                              <option value="vip">VIP (Auto-Escalate)</option>
+                            </select>
+                          </div>
+                          <div className="form-group">
+                            <label htmlFor={`comp-${c.id}`}>Company</label>
+                            <input
+                              id={`comp-${c.id}`}
+                              placeholder="Company name"
+                              value={contactDraft.company}
+                              onChange={(e) => setContactDraft({ ...contactDraft, company: e.target.value })}
+                            />
+                          </div>
+                          <div className="form-group">
+                            <label htmlFor={`cnotes-${c.id}`}>Account Note</label>
+                            <input
+                              id={`cnotes-${c.id}`}
+                              placeholder="Contract or VIP notes..."
+                              value={contactDraft.notes}
+                              onChange={(e) => setContactDraft({ ...contactDraft, notes: e.target.value })}
+                            />
+                          </div>
+                          <div className="editor-actions">
+                            <button
+                              type="button"
+                              className="btn-save-draft"
+                              disabled={savingContact}
+                              onClick={() => void handleSaveContact(c.id)}
+                            >
+                              <Save size={13} />
+                              <span>{savingContact ? 'Saving...' : 'Save'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-cancel-draft"
+                              onClick={() => setEditingContactId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="contact-card-actions">
+                          {currentRole !== 'auditor' && (
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              onClick={() => startEditingContact(c)}
+                            >
+                              <Edit3 size={13} />
+                              <span>Edit Profile</span>
+                            </button>
+                          )}
+                          <button
+                            className="btn-view-history"
+                            onClick={() => {
+                              setSelectedContactEmail(c.email);
+                              setActiveTab('inquiries');
+                            }}
+                          >
+                            View Inquiries →
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <button
-                      className="btn-view-history"
-                      onClick={() => {
-                        setSelectedContactEmail(c.email);
-                        setActiveTab('inquiries');
-                      }}
-                    >
-                      View Inquiries →
-                    </button>
-                  </div>
-                );
-              })}
+                  );
+                })}
             </div>
           </section>
         ) : activeTab === 'analytics' ? (
@@ -2600,6 +2777,16 @@ function App() {
 
                         <div className="tag-row">
                           {renderChannelBadge(item.channel)}
+                          {(() => {
+                            const matched = contacts.find((c) => c.email.toLowerCase() === item.email.toLowerCase());
+                            const tier = matched?.tier || 'standard';
+                            return tier !== 'standard' ? (
+                              <span className={`tier-pill ${tier}`}>
+                                {tier === 'vip' && <Crown size={11} />}
+                                <span>{tier.toUpperCase()}</span>
+                              </span>
+                            ) : null;
+                          })()}
                           <span className="tag category">{item.classification.category}</span>
                           <span className={`tag priority ${item.classification.priority}`}>
                             {item.classification.priority} priority

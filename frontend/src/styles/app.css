@@ -2400,6 +2400,78 @@ button, input, textarea, select {
   overflow-wrap: anywhere;
 }
 
+/* CRM Account Tiers & Contact Editor */
+.contact-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.tier-pill.vip {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+}
+
+.tier-pill.enterprise {
+  background: var(--primary-subtle);
+  color: var(--primary);
+  border: 1px solid rgba(79, 70, 229, 0.25);
+}
+
+.tier-pill.standard {
+  background: #f1f5f9;
+  color: var(--text-muted);
+}
+
+.contact-company {
+  display: block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-main);
+  margin-top: 2px;
+}
+
+.contact-note-preview {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  background: #f8fafc;
+  padding: 6px 8px;
+  border-radius: 6px;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+}
+
+.contact-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.contact-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-color);
+}
+
 .webhook-log-error {
   font-size: 0.8rem;
   color: #b91c1c;

@@ -354,4 +354,35 @@ describe('FlowPilot Backend Integration Suite', () => {
       await new Promise((resolve) => receiver.close(resolve));
     }
   });
+
+  it('updates CRM contact tier to VIP and auto-escalates future routine tickets', async () => {
+    const contacts = await api('/api/contacts');
+    const target = contacts.data.find((c) => c.email === 'ada@analytical.io');
+    assert.ok(target);
+
+    const auditorEdit = await api(`/api/contacts/${target.id}`, 'PATCH', { 'x-actor-role': 'auditor' }, {
+      tier: 'vip',
+    });
+    assert.equal(auditorEdit.status, 403);
+
+    const upgraded = await api(`/api/contacts/${target.id}`, 'PATCH', { 'x-actor-role': 'agent' }, {
+      tier: 'vip',
+      company: 'Analytical Engine Ltd',
+      notes: 'Annual enterprise contract',
+    });
+    assert.equal(upgraded.status, 200);
+    assert.equal(upgraded.data.tier, 'vip');
+    assert.equal(upgraded.data.company, 'Analytical Engine Ltd');
+
+    // Routine non-urgent message from a VIP contact should auto-escalate to high priority & approval queue
+    const vipTicket = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      name: 'Ada Lovelace',
+      email: 'ada@analytical.io',
+      subject: 'Quick general question',
+      message: 'Just checking on our account onboarding checklist for next week.',
+    });
+    assert.equal(vipTicket.status, 201);
+    assert.equal(vipTicket.data.classification.priority, 'high');
+    assert.equal(vipTicket.data.status, 'pending_approval');
+  });
 });
