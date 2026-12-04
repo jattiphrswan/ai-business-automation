@@ -2534,7 +2534,7 @@ button, input, textarea, select {
 
 .login-card {
   width: 100%;
-  max-width: 640px;
+  max-width: 440px;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: 16px;
@@ -2607,81 +2607,13 @@ button, input, textarea, select {
   margin-top: 4px;
 }
 
-.demo-accounts-section {
-  margin-top: 22px;
-  padding-top: 18px;
-  border-top: 1px solid var(--border-color);
-}
-
-.demo-accounts-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 10px;
-}
-
-.demo-accounts-head span {
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--text-main);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.demo-accounts-head small {
-  font-size: 0.76rem;
+.login-footer-note {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 0.78rem;
   color: var(--text-muted);
-}
-
-.demo-accounts-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
-}
-
-.demo-account-btn {
-  text-align: left;
-  background: #f8fafc;
-  border: 1px solid var(--border-color);
-  border-radius: 10px;
-  padding: 10px 12px;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  transition: all 0.15s ease;
-}
-
-.demo-account-btn:hover:not(:disabled) {
-  border-color: var(--primary);
-  background: var(--primary-subtle);
-  transform: translateY(-1px);
-}
-
-.demo-account-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.demo-account-top strong {
-  font-size: 0.84rem;
-  color: var(--text-main);
-}
-
-.demo-account-scope {
-  font-size: 0.75rem;
-  color: var(--text-muted);
-}
-
-.demo-account-creds {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  color: var(--primary);
-  word-break: break-all;
+  text-align: center;
 }
 
 /* Position Pills, Header User Badge & Logout Button */
@@ -3015,8 +2947,7 @@ button, input, textarea, select {
   }
 
   .perm-toggle-grid,
-  .create-user-grid,
-  .demo-accounts-grid {
+  .create-user-grid {
     grid-template-columns: 1fr;
   }
 }

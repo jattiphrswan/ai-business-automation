@@ -118,49 +118,6 @@ const PERMISSION_META: { key: PermissionKey; label: string; hint: string }[] = [
   { key: 'manageUsers', label: 'Admin User Access', hint: 'Create accounts & toggle permissions' },
 ];
 
-const DEMO_LOGINS: { role: UserRole; label: string; badge: string; email: string; password: string; scope: string }[] = [
-  {
-    role: 'admin',
-    label: 'System Admin',
-    badge: 'ADMIN',
-    email: 'admin@flowpilot.ai',
-    password: 'Admin@123',
-    scope: 'Full data + permissions control',
-  },
-  {
-    role: 'manager',
-    label: 'Operations Manager',
-    badge: 'MANAGER',
-    email: 'manager@flowpilot.ai',
-    password: 'Manager@123',
-    scope: 'All tickets, approvals & analytics',
-  },
-  {
-    role: 'employee',
-    label: 'Sarah Chen',
-    badge: 'EMPLOYEE',
-    email: 'sarah@flowpilot.ai',
-    password: 'Staff@123',
-    scope: 'Assigned tickets only (restricted)',
-  },
-  {
-    role: 'employee',
-    label: 'Marcus Vance',
-    badge: 'EMPLOYEE',
-    email: 'marcus@flowpilot.ai',
-    password: 'Staff@123',
-    scope: 'Assigned tickets only (restricted)',
-  },
-  {
-    role: 'auditor',
-    label: 'Compliance Auditor',
-    badge: 'AUDITOR',
-    email: 'auditor@flowpilot.ai',
-    password: 'Audit@123',
-    scope: 'Read-only all data & audit trail',
-  },
-];
-
 interface Classification {
   category: string;
   priority: 'high' | 'normal';
@@ -1778,34 +1735,9 @@ function App() {
             </button>
           </form>
 
-          <div className="demo-accounts-section">
-            <div className="demo-accounts-head">
-              <span>Quick Position Sign-In</span>
-              <small>Click a role to test data isolation</small>
-            </div>
-            <div className="demo-accounts-grid">
-              {DEMO_LOGINS.map((acct) => (
-                <button
-                  key={acct.email}
-                  type="button"
-                  className="demo-account-btn"
-                  disabled={loginLoading}
-                  onClick={() => {
-                    setLoginEmail(acct.email);
-                    setLoginPassword(acct.password);
-                    void performLogin(acct.email, acct.password);
-                  }}
-                >
-                  <div className="demo-account-top">
-                    <strong>{acct.label}</strong>
-                    <span className={`role-pill role-${acct.role}`}>{acct.badge}</span>
-                  </div>
-                  <span className="demo-account-scope">{acct.scope}</span>
-                  <code className="demo-account-creds">{acct.email} · {acct.password}</code>
-                </button>
-              ))}
-            </div>
-          </div>
+          <p className="login-footer-note">
+            Need access or higher permissions? Contact your Workspace Admin.
+          </p>
         </div>
       </div>
     );
