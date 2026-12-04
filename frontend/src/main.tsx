@@ -374,6 +374,11 @@ function App() {
   });
   const [savingContact, setSavingContact] = useState(false);
 
+  // Audit Trail Explorer state
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditGroupFilter, setAuditGroupFilter] = useState<'all' | 'inquiries' | 'approvals' | 'dispatch' | 'governance' | 'collaboration'>('all');
+  const [auditRoleFilter, setAuditRoleFilter] = useState<string>('all');
+
   // Draft editing & AI regenerate state
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [draftEditText, setDraftEditText] = useState<string>('');
@@ -1190,6 +1195,69 @@ function App() {
     document.body.removeChild(link);
   }
 
+  // Filtered Audit Logs & CSV Export
+  const filteredAuditLogs = useMemo(() => {
+    const groupMatchers: Record<string, (t: string) => boolean> = {
+      inquiries: (t) => t === 'inquiry_created',
+      approvals: (t) => t.includes('draft_') || t === 'bulk_approved',
+      dispatch: (t) => t.includes('send') || t.includes('sent') || t.includes('alert_'),
+      governance: (t) =>
+        t.startsWith('rules_') ||
+        t.startsWith('alerts_') ||
+        t.startsWith('webhook_') ||
+        t.startsWith('template_') ||
+        t.startsWith('sla_') ||
+        t.startsWith('contact_'),
+      collaboration: (t) => t.includes('assign') || t.includes('note') || t.includes('archive') || t.includes('restore'),
+    };
+
+    return auditLogs.filter((log) => {
+      if (auditGroupFilter !== 'all') {
+        const matchFn = groupMatchers[auditGroupFilter];
+        if (matchFn && !matchFn(log.type)) return false;
+      }
+      if (auditRoleFilter !== 'all') {
+        const actorRole = String(log.detail?.role || '').toLowerCase();
+        if (actorRole !== auditRoleFilter) return false;
+      }
+      if (auditSearch.trim()) {
+        const q = auditSearch.toLowerCase().trim();
+        const hay = `${log.type} ${log.entityId} ${JSON.stringify(log.detail)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [auditLogs, auditGroupFilter, auditRoleFilter, auditSearch]);
+
+  function handleExportAuditCSV() {
+    if (currentRole === 'agent') {
+      setFeedback({ text: 'Audit export is restricted to Supervisors and Compliance Auditors.', type: 'error' });
+      return;
+    }
+    if (filteredAuditLogs.length === 0) return;
+
+    const headers = ['ID', 'Timestamp', 'Event Type', 'Entity ID', 'Actor', 'Role', 'Details'];
+    const rows = filteredAuditLogs.map((log) => [
+      log.id,
+      log.at,
+      log.type,
+      log.entityId,
+      `"${String(log.detail?.actor || 'system').replace(/"/g, '""')}"`,
+      String(log.detail?.role || 'system'),
+      `"${JSON.stringify(log.detail).replace(/"/g, '""')}"`,
+    ]);
+
+    const csvContent = [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `flowpilot_audit_${new Date().toISOString().slice(0, 10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+
   // Filter & Search Logic
   const displayedList = useMemo(() => {
     let list =
@@ -1897,31 +1965,119 @@ function App() {
             </div>
           </div>
         ) : activeTab === 'audit' ? (
-          /* VIEW 3: AUDIT TRAIL */
+          /* VIEW 3: AUDIT TRAIL EXPLORER */
           <section className="card full-width">
             <div className="card-header space-between">
               <div>
-                <h2>Security & Compliance Audit Trail</h2>
-                <p>Immutable log of automated decisions, human approvals, and customer dispatch actions.</p>
+                <h2>Security &amp; Compliance Audit Trail</h2>
+                <p>
+                  Showing {filteredAuditLogs.length} of {auditLogs.length} immutable compliance events.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={currentRole === 'agent' || filteredAuditLogs.length === 0}
+                onClick={handleExportAuditCSV}
+              >
+                <Download size={14} />
+                <span>Export Audit CSV</span>
+              </button>
+            </div>
+
+            <div className="filter-toolbar" style={{ marginBottom: 16 }}>
+              <div className="search-box">
+                <Search size={15} />
+                <input
+                  type="text"
+                  placeholder="Search audit events by actor, event type, email, or ticket ID..."
+                  value={auditSearch}
+                  onChange={(e) => setAuditSearch(e.target.value)}
+                />
+                {auditSearch && (
+                  <button className="search-clear" onClick={() => setAuditSearch('')}>
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+
+              <div className="filter-chips">
+                <div className="chip-group">
+                  <span className="chip-label">Event Group:</span>
+                  {(['all', 'inquiries', 'approvals', 'dispatch', 'governance', 'collaboration'] as const).map((grp) => (
+                    <button
+                      key={grp}
+                      type="button"
+                      className={`chip ${auditGroupFilter === grp ? 'active' : ''}`}
+                      onClick={() => setAuditGroupFilter(grp)}
+                    >
+                      {grp}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="chip-group">
+                  <span className="chip-label">Actor Role:</span>
+                  {['all', 'supervisor', 'agent', 'auditor'].map((role) => (
+                    <button
+                      key={role}
+                      type="button"
+                      className={`chip ${auditRoleFilter === role ? 'active' : ''}`}
+                      onClick={() => setAuditRoleFilter(role)}
+                    >
+                      {role}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
-            <div className="audit-timeline">
-              {auditLogs.map((log) => (
-                <div className="audit-item" key={log.id}>
-                  <div className={`audit-badge ${log.type}`}>
-                    {log.type.includes('approve') ? <Check size={14} /> : log.type.includes('send') ? <Send size={14} /> : <FileText size={14} />}
-                  </div>
-                  <div className="audit-content">
-                    <div className="audit-header">
-                      <strong>{log.type.replaceAll('_', ' ').toUpperCase()}</strong>
-                      <span className="audit-time">{new Date(log.at).toLocaleString()}</span>
+            {filteredAuditLogs.length === 0 ? (
+              <div className="empty-state">
+                <ShieldCheck size={34} />
+                <p>No audit events match your current compliance filters.</p>
+              </div>
+            ) : (
+              <div className="audit-timeline">
+                {filteredAuditLogs.map((log) => {
+                  const actorName = typeof log.detail?.actor === 'string' ? log.detail.actor : '';
+                  const actorRole = typeof log.detail?.role === 'string' ? log.detail.role : '';
+                  const badgeVariant = log.type.includes('reject') || log.type.includes('failed')
+                    ? 'danger'
+                    : log.type.includes('approve') || log.type.includes('send') || log.type.includes('sent')
+                    ? 'success'
+                    : log.type.includes('alert') || log.type.includes('sla')
+                    ? 'warn'
+                    : 'info';
+                  return (
+                    <div className="audit-item" key={log.id}>
+                      <div className={`audit-badge ${badgeVariant}`}>
+                        {log.type.includes('reject') ? (
+                          <X size={14} />
+                        ) : log.type.includes('approve') ? (
+                          <Check size={14} />
+                        ) : log.type.includes('send') || log.type.includes('sent') ? (
+                          <Send size={14} />
+                        ) : (
+                          <FileText size={14} />
+                        )}
+                      </div>
+                      <div className="audit-content">
+                        <div className="audit-header">
+                          <div className="audit-title-group">
+                            <strong>{log.type.replaceAll('_', ' ').toUpperCase()}</strong>
+                            {actorName && <span className="tag engine">{actorName}</span>}
+                            {actorRole && <span className="tag category">{actorRole}</span>}
+                          </div>
+                          <span className="audit-time">{new Date(log.at).toLocaleString()}</span>
+                        </div>
+                        <p className="audit-detail">{JSON.stringify(log.detail)}</p>
+                      </div>
                     </div>
-                    <p className="audit-detail">{JSON.stringify(log.detail)}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
         ) : activeTab === 'rules' ? (
           /* VIEW 3.5: AUTOMATION RULES & SLA THRESHOLD MANAGER */

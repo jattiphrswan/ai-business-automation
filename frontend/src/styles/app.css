@@ -1459,14 +1459,45 @@ button, input, textarea, select {
   flex-shrink: 0;
 }
 
+.audit-badge.success {
+  background-color: var(--success-bg);
+  color: #047857;
+}
+
+.audit-badge.danger {
+  background-color: var(--danger-bg);
+  color: #b91c1c;
+}
+
+.audit-badge.warn {
+  background-color: var(--warning-bg);
+  color: #b45309;
+}
+
+.audit-badge.info {
+  background-color: var(--primary-subtle);
+  color: var(--primary);
+}
+
 .audit-content {
   flex: 1;
+  min-width: 0;
 }
 
 .audit-header {
   display: flex;
   justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: 0.85rem;
+}
+
+.audit-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .audit-header strong {

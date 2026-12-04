@@ -195,7 +195,27 @@ app.get('/api/approvals', wrap(async (_req, res) => {
   const store = await readStore();
   res.json(store.inquiries.filter((item) => !item.archivedAt && item.status === 'pending_approval'));
 }));
-app.get('/api/audit', wrap(async (_req, res) => res.json((await readStore()).audit)));
+app.get('/api/audit', wrap(async (req, res) => {
+  const store = await readStore();
+  const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
+  const roleFilter = typeof req.query.role === 'string' ? req.query.role.trim().toLowerCase() : '';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+  const filtered = store.audit.filter((entry) => {
+    if (typeFilter && typeFilter !== 'all' && !entry.type.toLowerCase().includes(typeFilter)) return false;
+    if (roleFilter && roleFilter !== 'all') {
+      const entryRole = String(entry.detail?.role || '').toLowerCase();
+      if (entryRole !== roleFilter) return false;
+    }
+    if (q) {
+      const haystack = `${entry.type} ${entry.entityId} ${JSON.stringify(entry.detail || {})}`.toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
+
+  res.json(filtered);
+}));
 app.get('/api/rules', wrap(async (_req, res) => res.json((await readStore()).rules)));
 app.get('/api/templates', wrap(async (_req, res) => res.json((await readStore()).templates)));
 

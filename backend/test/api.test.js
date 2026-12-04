@@ -385,4 +385,19 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(vipTicket.data.classification.priority, 'high');
     assert.equal(vipTicket.data.status, 'pending_approval');
   });
+
+  it('filters audit trail events by type, actor role, and search query', async () => {
+    const byType = await api('/api/audit?type=contact_updated');
+    assert.equal(byType.status, 200);
+    assert.ok(byType.data.length >= 1);
+    assert.ok(byType.data.every((entry) => entry.type === 'contact_updated'));
+
+    const byRoleAndQuery = await api('/api/audit?type=contact_updated&role=agent&q=ada@analytical.io');
+    assert.equal(byRoleAndQuery.status, 200);
+    assert.ok(byRoleAndQuery.data.length >= 1);
+
+    const noMatch = await api('/api/audit?role=auditor&q=nonexistent_xyz_999');
+    assert.equal(noMatch.status, 200);
+    assert.equal(noMatch.data.length, 0);
+  });
 });
