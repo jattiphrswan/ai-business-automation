@@ -253,6 +253,58 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(lockedAttempt.status, 429);
   });
 
+  it('streams authenticated SSE real-time sync events and isolates private security events', async () => {
+    const anonStream = await fetch(`${BASE}/api/events`);
+    assert.equal(anonStream.status, 401);
+
+    const controller = new AbortController();
+    const res = await fetch(`${BASE}/api/events?token=${encodeURIComponent(sarahToken)}`, {
+      signal: controller.signal,
+    });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type') || '', /text\/event-stream/);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    async function readUntil(substring) {
+      const deadline = Date.now() + 3000;
+      while (!buffer.includes(substring)) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for "${substring}" in SSE stream: ${buffer}`);
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+      }
+    }
+
+    try {
+      await readUntil('event: connected');
+
+      // Marcus permission update should NOT leak to Sarah's stream
+      await api('/api/users/usr-emp-marcus/permissions', 'PATCH', auth(adminToken), {
+        permissions: { exportCsv: true },
+      });
+      await api('/api/users/usr-emp-marcus/permissions', 'PATCH', auth(adminToken), {
+        resetToRoleDefaults: true,
+      });
+
+      // Inquiry mutation triggers general sync event
+      await api('/api/inquiries', 'POST', auth(managerToken), {
+        name: 'Realtime Client',
+        email: 'realtime@test.io',
+        subject: 'Live sync check',
+        message: 'Confirming SSE broadcasts inquiries_updated cleanly.',
+      });
+
+      await readUntil('inquiries_updated');
+      assert.equal(buffer.includes('usr-emp-marcus'), false);
+    } finally {
+      controller.abort();
+      await reader.cancel().catch(() => {});
+    }
+  });
+
   it('handles full inquiry -> edit variables -> approve -> mail dispatch flow', async () => {
     const created = await api('/api/inquiries', 'POST', auth(sarahToken), {
       name: 'Ada Lovelace',

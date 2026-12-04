@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Inbox,
@@ -436,6 +436,8 @@ function App() {
   const [resetPwdValue, setResetPwdValue] = useState('');
   const [resettingPwd, setResettingPwd] = useState(false);
   const [resetPwdError, setResetPwdError] = useState<string | null>(null);
+  const [liveSyncState, setLiveSyncState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
+  const syncTimerRef = useRef<number | null>(null);
 
   // Email Dispatch & Reject Modal State
   const [sendModalInquiry, setSendModalInquiry] = useState<Inquiry | null>(null);
@@ -524,12 +526,17 @@ function App() {
   }
 
   // Fetch all data scoped to the logged-in account
-  async function fetchData(clearFeedback = false, tokenOverride?: string, userOverride?: AuthUser | null) {
+  async function fetchData(
+    clearFeedback = false,
+    tokenOverride?: string,
+    userOverride?: AuthUser | null,
+    silent = false
+  ) {
     const token = tokenOverride ?? authToken;
     const activeUser = userOverride !== undefined ? userOverride : currentUser;
     if (!token || !activeUser) return;
 
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const headers = authHeaders(token);
       const [
@@ -635,6 +642,64 @@ function App() {
       cancelled = true;
     };
   }, []);
+
+  // Real-time Server-Sent Events (SSE) multi-user sync
+  useEffect(() => {
+    if (!authToken || !currentUser?.id || typeof EventSource === 'undefined') return;
+
+    setLiveSyncState('connecting');
+    const url = `${API}/api/events?token=${encodeURIComponent(authToken)}`;
+    const source = new EventSource(url);
+
+    source.addEventListener('connected', () => {
+      setLiveSyncState('live');
+    });
+
+    source.addEventListener('sync', (evt) => {
+      let reason = '';
+      try {
+        const parsed = JSON.parse((evt as MessageEvent).data || '{}');
+        reason = parsed.reason || '';
+      } catch {
+        reason = '';
+      }
+
+      if (syncTimerRef.current) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+
+      syncTimerRef.current = window.setTimeout(() => {
+        if (reason === 'permissions_updated' || reason === 'user_deactivated' || reason === 'user_password_reset') {
+          void (async () => {
+            const res = await fetch(`${API}/api/auth/me`, { headers: authHeaders(authToken) });
+            if (!res.ok) {
+              resetSessionState('Your session or access permissions changed. Please sign in again.');
+              return;
+            }
+            const me = await res.json();
+            if (me.user) {
+              setCurrentUser(me.user);
+              setSessionExpiresAt(me.expiresAt || null);
+              await fetchData(false, authToken, me.user, true);
+            }
+          })();
+        } else {
+          void fetchData(false, authToken, currentUser, true);
+        }
+      }, 150);
+    });
+
+    source.onerror = () => {
+      setLiveSyncState('reconnecting');
+    };
+
+    return () => {
+      if (syncTimerRef.current) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+      source.close();
+    };
+  }, [authToken, currentUser?.id]);
 
   async function performLogin(emailInput: string, passwordInput: string) {
     setLoginLoading(true);
@@ -2058,6 +2123,10 @@ function App() {
               <LogOut size={15} />
               <span>Logout</span>
             </button>
+            <div className="system-pill" title="Real-time server-sent event connection">
+              <span className="dot" style={liveSyncState === 'live' ? undefined : { background: '#f59e0b' }}></span>
+              {liveSyncState === 'live' ? 'Live Sync' : 'Reconnecting'}
+            </div>
           </div>
         </header>
 

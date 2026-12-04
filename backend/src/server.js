@@ -187,9 +187,52 @@ function recordFailedLoginAttempt(key) {
 }
 
 // Authentication & Authorization Helpers
+const sseClients = new Set();
+
+function sendSseEvent(res, eventName, payload) {
+  try {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+  } catch {
+    // Disconnected client cleanup handled via request close event
+  }
+}
+
+function broadcastSync(reason, { targetUserId = null, actor = '' } = {}) {
+  const payload = {
+    reason,
+    at: new Date().toISOString(),
+    ...(targetUserId ? { targetUserId } : {}),
+    ...(actor ? { actor } : {}),
+  };
+  const targetedSecurity = ['permissions_updated', 'user_deactivated', 'user_password_reset'].includes(reason);
+  for (const client of sseClients) {
+    if (targetedSecurity && targetUserId) {
+      if (client.userId === targetUserId || client.role === 'admin') {
+        sendSseEvent(client.res, 'sync', payload);
+      }
+    } else {
+      sendSseEvent(client.res, 'sync', payload);
+    }
+  }
+}
+
+function disconnectUserStreams(userId) {
+  for (const client of Array.from(sseClients)) {
+    if (client.userId === userId) {
+      sseClients.delete(client);
+      try {
+        client.res.end();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 async function authenticate(req, res) {
   const header = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const queryToken = req.path === '/api/events' && typeof req.query?.token === 'string' ? req.query.token.trim() : '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : queryToken;
   if (!token) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
     return null;
@@ -359,6 +402,7 @@ app.post('/api/users', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync('user_created', { targetUserId: newUser.id, actor: user.name });
   res.status(201).json(sanitizeUser(newUser));
 }));
 
@@ -405,6 +449,11 @@ app.patch('/api/users/:id/permissions', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync(target.active ? 'permissions_updated' : 'user_deactivated', {
+    targetUserId: target.id,
+    actor: user.name,
+  });
+  if (!target.active) disconnectUserStreams(target.id);
   res.json(sanitizeUser(target));
 }));
 
@@ -431,8 +480,48 @@ app.post('/api/users/:id/reset-password', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync('user_password_reset', { targetUserId: target.id, actor: user.name });
+  disconnectUserStreams(target.id);
   res.json({ ok: true, id: target.id, email: target.email });
 }));
+
+// Live Real-Time Sync Stream (Server-Sent Events)
+app.get('/api/events', async (req, res, next) => {
+  try {
+    const auth = await authenticate(req, res);
+    if (!auth) return;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const client = {
+      res,
+      token: auth.token,
+      userId: auth.user.id,
+      role: auth.user.role,
+    };
+    sseClients.add(client);
+    sendSseEvent(res, 'connected', { userId: auth.user.id, at: new Date().toISOString() });
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(client);
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // System & Metrics
 app.get('/api/health', wrap(async (_req, res) => {
@@ -510,6 +599,7 @@ app.patch('/api/contacts/:id', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync('contacts_updated', { actor: user.name });
   res.json(contact);
 }));
 
@@ -573,6 +663,7 @@ app.post('/api/templates', wrap(async (req, res) => {
   store.templates = [created, ...(store.templates || [])];
   logAudit(store, 'template_created', created.id, { name: created.name, category: created.category, actor: user.name, role: user.role });
   await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
   res.status(201).json(store.templates);
 }));
 
@@ -588,6 +679,7 @@ app.delete('/api/templates/:id', wrap(async (req, res) => {
   store.templates = store.templates.filter((t) => t.id !== req.params.id);
   logAudit(store, 'template_deleted', req.params.id, { actor: user.name, role: user.role });
   await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
   res.json(store.templates);
 }));
 
@@ -611,6 +703,7 @@ app.patch('/api/rules', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
   res.json(store.rules);
 }));
 
@@ -674,6 +767,7 @@ app.patch('/api/alerts', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
   res.json({ ...store.alerts, isMasked: false });
 }));
 
@@ -786,6 +880,7 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
 
   res.json({ ...snapshot, alertDispatched, ...(alertError ? { alertError } : {}) });
 }));
@@ -894,6 +989,7 @@ app.post('/api/inquiries', async (req, res, next) => {
       inquiry.assignee = user.name;
     }
     await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
     res.status(201).json(inquiry);
   } catch (err) {
     next(err);
@@ -930,6 +1026,7 @@ app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
 
   logAudit(store, 'draft_edited', inquiry.id, { actor: user.name, role: user.role });
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
 }));
 
@@ -970,6 +1067,7 @@ app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
   });
 
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
 }));
 
@@ -1008,6 +1106,7 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
   });
 
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
 }));
 
@@ -1049,6 +1148,7 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
   });
 
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.status(201).json(inquiry);
 }));
 
@@ -1082,6 +1182,7 @@ app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
   });
 
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
 }));
 
@@ -1115,6 +1216,7 @@ async function handleDecision(req, res, decision) {
 
   logAudit(store, `draft_${decision}`, inquiry.id, { reason, actor: user.name, role: user.role });
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
 }
 
@@ -1164,6 +1266,7 @@ app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
   });
 
   await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
 }));
 
@@ -1240,6 +1343,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       role: user.role,
     });
     await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
   }
 
   res.json({
@@ -1289,6 +1393,7 @@ app.post('/api/webhooks/rotate', wrap(async (req, res) => {
   store.webhookSecret = `fp_wh_${crypto.randomBytes(12).toString('hex')}`;
   logAudit(store, 'webhook_token_rotated', 'webhook-config', { actor: user.name, role: user.role });
   await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
   res.json({ token: store.webhookSecret });
 }));
 
@@ -1348,6 +1453,7 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
       payload: raw,
     });
     await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: 'webhook' });
 
     res.status(201).json({
       ok: true,
