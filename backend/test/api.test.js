@@ -343,8 +343,65 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(sent.status, 200);
     assert.equal(sent.data.status, 'sent');
     assert.equal(sent.data.delivery.provider, 'simulated');
+    assert.equal(sent.data.thread.length, 2);
+    assert.equal(sent.data.thread[0].sender, 'customer');
+    assert.equal(sent.data.thread[1].sender, 'agent');
     assert.match(sent.data.draft, /Ada Lovelace/);
     assert.match(sent.data.draft, new RegExp(created.data.id.slice(0, 8)));
+  });
+
+  it('supports multi-turn customer follow-up replies via UI endpoint and threaded webhooks', async () => {
+    const ticket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Threaded User',
+      email: 'thread@example.com',
+      subject: 'Account access question',
+      message: 'How do I enable 2FA for my team?',
+    });
+    assert.equal(ticket.status, 201);
+    assert.equal(ticket.data.thread.length, 1);
+
+    // Default assignee for account category is Priya Patel (Support); employee Sarah cannot post reply on Priya's ticket
+    assert.equal(ticket.data.assignee, 'Priya Patel (Support)');
+    const sarahBlocked = await api(`/api/inquiries/${ticket.data.id}/reply`, 'POST', auth(sarahToken), {
+      message: 'Should be blocked by ticket scope isolation.',
+    });
+    assert.equal(sarahBlocked.status, 403);
+
+    // Auditor cannot post follow-up reply
+    const auditorBlocked = await api(`/api/inquiries/${ticket.data.id}/reply`, 'POST', auth(auditorToken), {
+      message: 'Auditors are read-only.',
+    });
+    assert.equal(auditorBlocked.status, 403);
+
+    // Approve & send initial draft -> turn count becomes 2
+    const approved = await api(`/api/approvals/${ticket.data.id}/approve`, 'POST', auth(managerToken), {});
+    assert.equal(approved.status, 200);
+    const sent = await api(`/api/inquiries/${ticket.data.id}/send`, 'POST', auth(managerToken), {});
+    assert.equal(sent.status, 200);
+    assert.equal(sent.data.thread.length, 2);
+
+    // Customer follow-up reply reopens ticket with fresh AI draft and 3 turns
+    const followUp = await api(`/api/inquiries/${ticket.data.id}/reply`, 'POST', auth(managerToken), {
+      message: 'Wait — this is urgent, we also need an invoice refund!',
+    });
+    assert.equal(followUp.status, 201);
+    assert.equal(followUp.data.thread.length, 3);
+    assert.equal(followUp.data.thread[2].sender, 'customer');
+    assert.equal(followUp.data.status, 'pending_approval');
+
+    // Threaded inbound webhook reply appends 4th turn
+    const whInfo = await api('/api/webhooks', 'GET', auth(adminToken));
+    const whReply = await api('/api/webhooks/incoming', 'POST', { 'x-webhook-token': whInfo.data.token }, {
+      inquiryId: ticket.data.id,
+      message: 'Customer attached billing receipt screenshot in reply.',
+    });
+    assert.equal(whReply.status, 201);
+    assert.equal(whReply.data.threaded, true);
+    assert.equal(whReply.data.turnCount, 4);
+
+    const fetched = await api('/api/inquiries', 'GET', auth(managerToken));
+    const persisted = fetched.data.find((x) => x.id === ticket.data.id);
+    assert.equal(persisted.thread.length, 4);
   });
 
   it('processes bulk approve and bulk send atomically', async () => {

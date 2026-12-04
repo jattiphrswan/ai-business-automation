@@ -135,6 +135,17 @@ interface InternalNote {
   at: string;
 }
 
+interface ThreadMessage {
+  id: string;
+  sender: 'customer' | 'agent';
+  author: string;
+  body: string;
+  channel?: string;
+  provider?: string;
+  messageId?: string;
+  at: string;
+}
+
 interface Inquiry {
   id: string;
   name: string;
@@ -149,6 +160,7 @@ interface Inquiry {
   isEdited?: boolean;
   assignee?: string;
   notes?: InternalNote[];
+  thread?: ThreadMessage[];
   slaTargetHours?: number;
   slaDeadline?: string;
   archivedAt?: string;
@@ -460,6 +472,8 @@ function App() {
   // Team Assignment & Internal Notes state
   const [noteTextById, setNoteTextById] = useState<Record<string, string>>({});
   const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+  const [replyTextById, setReplyTextById] = useState<Record<string, string>>({});
+  const [savingReplyId, setSavingReplyId] = useState<string | null>(null);
 
   // CRM Search & Contact Profile Editor state
   const [contactSearch, setContactSearch] = useState('');
@@ -1559,6 +1573,36 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingNoteId(null);
+    }
+  }
+
+  async function handleLogCustomerReply(id: string) {
+    if (!hasPerm('createInquiries')) {
+      setFeedback({ text: 'Permission to log follow-up replies is restricted.', type: 'error' });
+      return;
+    }
+    const message = (replyTextById[id] || '').trim();
+    if (message.length < 2) return;
+
+    setSavingReplyId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/reply`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ message }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not log customer follow-up reply.');
+      setReplyTextById((prev) => ({ ...prev, [id]: '' }));
+      setFeedback({
+        text: `Follow-up reply logged (${data.thread?.length || 2} turns). Fresh AI draft generated!`,
+        type: 'success',
+      });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingReplyId(null);
     }
   }
 
@@ -3678,6 +3722,9 @@ function App() {
                             <span className="tag engine">{item.classification.method}</span>
                           )}
                           {item.isEdited && <span className="tag edited">Human Edited</span>}
+                          {(item.thread?.length || 1) > 1 && (
+                            <span className="tag category">{item.thread?.length} turns</span>
+                          )}
                           <span className={`owner-pill ${item.assignee ? 'assigned' : 'unassigned'}`}>
                             <UserPlus size={11} />
                             <span>{item.assignee || 'Unassigned'}</span>
@@ -3707,9 +3754,74 @@ function App() {
 
                           {isExpanded && (
                             <div className="expanded-body">
-                              <div className="message-box">
-                                <strong>Customer Message:</strong>
-                                <p>{item.message}</p>
+                              <div className="thread-panel">
+                                <div className="thread-panel-head">
+                                  <MessageSquare size={14} />
+                                  <strong>
+                                    Conversation Thread ({item.thread?.length || 1}{' '}
+                                    {(item.thread?.length || 1) === 1 ? 'message' : 'messages'})
+                                  </strong>
+                                </div>
+                                <div className="thread-timeline">
+                                  {(item.thread && item.thread.length > 0
+                                    ? item.thread
+                                    : [
+                                        {
+                                          id: `${item.id}-seed`,
+                                          sender: 'customer' as const,
+                                          author: item.name,
+                                          body: item.message,
+                                          channel: item.channel,
+                                          at: item.createdAt,
+                                        },
+                                      ]
+                                  ).map((msg) => (
+                                    <div key={msg.id} className={`thread-bubble ${msg.sender}`}>
+                                      <div className="thread-bubble-meta">
+                                        <strong>{msg.sender === 'customer' ? msg.author : `${msg.author} (Team)`}</strong>
+                                        <span>
+                                          {msg.provider ? `via ${msg.provider.toUpperCase()} · ` : ''}
+                                          {new Date(msg.at).toLocaleString([], {
+                                            month: 'short',
+                                            day: 'numeric',
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                          })}
+                                        </span>
+                                      </div>
+                                      <p>{msg.body}</p>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                {hasPerm('createInquiries') && (
+                                  <div className="note-composer" style={{ marginTop: 10 }}>
+                                    <input
+                                      type="text"
+                                      placeholder="Log customer follow-up reply (generates fresh AI response draft)..."
+                                      value={replyTextById[item.id] || ''}
+                                      onChange={(e) =>
+                                        setReplyTextById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void handleLogCustomerReply(item.id);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn-add-note"
+                                      disabled={
+                                        savingReplyId === item.id || (replyTextById[item.id] || '').trim().length < 2
+                                      }
+                                      onClick={() => void handleLogCustomerReply(item.id)}
+                                    >
+                                      {savingReplyId === item.id ? 'Generating...' : 'Log Customer Reply'}
+                                    </button>
+                                  </div>
+                                )}
                               </div>
 
                               <div className="draft-box">

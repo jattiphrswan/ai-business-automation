@@ -2849,6 +2849,68 @@ button, input, textarea, select {
   color: var(--text-main);
 }
 
+/* Multi-Turn Conversation Thread */
+.thread-panel {
+  background: #f8fafc;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.thread-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.84rem;
+  color: var(--text-main);
+  margin-bottom: 10px;
+}
+
+.thread-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thread-bubble {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+}
+
+.thread-bubble.customer {
+  border-left: 3px solid #3b82f6;
+}
+
+.thread-bubble.agent {
+  border-left: 3px solid #10b981;
+  background: #f0fdf4;
+}
+
+.thread-bubble-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.thread-bubble-meta strong {
+  color: var(--text-main);
+}
+
+.thread-bubble p {
+  font-size: 0.84rem;
+  color: var(--text-main);
+  white-space: pre-wrap;
+  line-height: 1.45;
+  margin: 0;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

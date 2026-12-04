@@ -122,6 +122,10 @@ const bulkSchema = z.object({
   assignee: z.string().trim().max(80).optional(),
 });
 
+const replySchema = z.object({
+  message: z.string().trim().min(2, 'Reply message must be at least 2 characters').max(5000),
+});
+
 const loginSchema = z.object({
   email: z.string().trim().email('Valid email is required'),
   password: z.string().min(1, 'Password is required'),
@@ -940,6 +944,16 @@ async function ingestInquiry(store, data, source = 'ui') {
     status,
     ...(autoAssignee ? { assignee: autoAssignee } : {}),
     notes: [],
+    thread: [
+      {
+        id: crypto.randomUUID(),
+        sender: 'customer',
+        author: data.name,
+        body: data.message,
+        channel: data.channel || 'web_form',
+        at: now,
+      },
+    ],
     slaTargetHours,
     slaDeadline,
     createdAt: now,
@@ -1186,6 +1200,118 @@ app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
   res.json(inquiry);
 }));
 
+function ensureInquiryThread(inquiry) {
+  if (Array.isArray(inquiry.thread) && inquiry.thread.length > 0) return inquiry.thread;
+  const seed = [
+    {
+      id: crypto.randomUUID(),
+      sender: 'customer',
+      author: inquiry.name,
+      body: inquiry.message,
+      channel: inquiry.channel || 'web_form',
+      at: inquiry.createdAt || new Date().toISOString(),
+    },
+  ];
+  if (inquiry.sentAt && inquiry.draft) {
+    seed.push({
+      id: crypto.randomUUID(),
+      sender: 'agent',
+      author: inquiry.assignee || 'Customer Operations Team',
+      body: inquiry.draft,
+      ...(inquiry.delivery || {}),
+      at: inquiry.sentAt,
+    });
+  }
+  inquiry.thread = seed;
+  return inquiry.thread;
+}
+
+async function appendCustomerReply(store, inquiry, replyMessage, source = 'ui', actorMeta = {}) {
+  const now = new Date().toISOString();
+  const thread = ensureInquiryThread(inquiry);
+  thread.push({
+    id: crypto.randomUUID(),
+    sender: 'customer',
+    author: inquiry.name,
+    body: replyMessage,
+    channel: inquiry.channel || 'web_form',
+    at: now,
+  });
+
+  const aiResult = await analyzeAndDraft(inquiry.name, inquiry.subject, replyMessage);
+  const rules = store.rules || DEFAULT_RULES;
+  const contact = (store.contacts || []).find((c) => c.id === inquiry.contactId);
+  const isVip = contact?.tier === 'vip';
+  const effectivePriority = isVip || aiResult.priority === 'high' ? 'high' : 'normal';
+  const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
+  const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
+  const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence || isVip);
+
+  let nextStatus = 'draft_ready';
+  if (requiresApproval) nextStatus = 'pending_approval';
+  else if (rules.autoApproveLowRisk) nextStatus = 'approved';
+
+  const slaTargetHours = effectivePriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  inquiry.classification = {
+    category: aiResult.category,
+    priority: effectivePriority,
+    requiresApproval,
+    sentiment: aiResult.sentiment,
+    confidence: aiResult.confidence,
+    method: aiResult.method,
+  };
+  inquiry.draft = aiResult.draft;
+  inquiry.isEdited = false;
+  inquiry.status = nextStatus;
+  inquiry.slaTargetHours = slaTargetHours;
+  inquiry.slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
+  delete inquiry.archivedAt;
+  inquiry.updatedAt = now;
+
+  logAudit(store, 'customer_reply_received', inquiry.id, {
+    turnCount: thread.length,
+    status: nextStatus,
+    priority: effectivePriority,
+    source,
+    ...actorMeta,
+  });
+
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  if (alerts.notifyOnEscalation && inquiry.status === 'pending_approval') {
+    await fireRuleAlert(store, 'escalation_required', inquiry);
+  } else if (alerts.notifyOnHighPriority && inquiry.classification.priority === 'high') {
+    await fireRuleAlert(store, 'high_priority_inquiry', inquiry);
+  }
+
+  return inquiry;
+}
+
+// Log / Simulate Customer Follow-Up Reply on Existing Thread
+app.post('/api/inquiries/:id/reply', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'createInquiries', res, 'Permission to log follow-up customer replies is required.')) {
+    return;
+  }
+
+  const parsed = replySchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid follow-up reply', issues: parsed.error.flatten() });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  await appendCustomerReply(store, inquiry, parsed.data.message, 'ui', { actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.status(201).json(inquiry);
+}));
+
 // Human Decisions (Approve / Reject)
 async function handleDecision(req, res, decision) {
   const auth = await authenticate(req, res);
@@ -1223,13 +1349,23 @@ async function handleDecision(req, res, decision) {
 app.post('/api/approvals/:id/approve', wrap((req, res) => handleDecision(req, res, 'approved')));
 app.post('/api/approvals/:id/reject', wrap((req, res) => handleDecision(req, res, 'rejected')));
 
-async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = null) {
+async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = null, actorName = 'Customer Operations Team') {
+  const thread = ensureInquiryThread(inquiry);
   const delivery = await sendCustomerEmail(inquiry);
   inquiry.draft = delivery.renderedBody;
   inquiry.delivery = { provider: delivery.provider, messageId: delivery.messageId };
   inquiry.status = 'sent';
   inquiry.sentAt = now;
   inquiry.updatedAt = now;
+  thread.push({
+    id: crypto.randomUUID(),
+    sender: 'agent',
+    author: actorName,
+    body: delivery.renderedBody,
+    provider: delivery.provider,
+    messageId: delivery.messageId,
+    at: now,
+  });
   if (store && (store.alerts || DEFAULT_ALERTS).notifyOnDispatch) {
     await fireRuleAlert(store, 'response_dispatched', inquiry);
   }
@@ -1255,7 +1391,7 @@ app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Only approved drafts can be delivered to customer' });
   }
 
-  const delivery = await dispatchInquiry(inquiry, new Date().toISOString(), store);
+  const delivery = await dispatchInquiry(inquiry, new Date().toISOString(), store, user.name);
 
   logAudit(store, 'response_sent', inquiry.id, {
     recipient: inquiry.email,
@@ -1306,7 +1442,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
     } else if (action === 'send' && inquiry.status === 'approved') {
-      await dispatchInquiry(inquiry, now, store);
+      await dispatchInquiry(inquiry, now, store, user.name);
       updatedIds.push(inquiry.id);
     } else if (action === 'assign') {
       if (assignee) {
@@ -1420,6 +1556,50 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
     }
 
     const raw = req.body || {};
+    const existingTarget =
+      typeof raw.inquiryId === 'string' && raw.inquiryId.trim()
+        ? store.inquiries.find((item) => item.id === raw.inquiryId.trim())
+        : null;
+
+    if (existingTarget) {
+      const replyParsed = replySchema.safeParse({
+        message: raw.message || raw.body || raw.text || '',
+      });
+      if (!replyParsed.success) {
+        recordWebhookLog(store, {
+          status: 400,
+          outcome: 'validation_failed',
+          channel: existingTarget.channel || 'webhook',
+          latencyMs: Date.now() - startedAt,
+          payload: raw,
+          error: 'Follow-up webhook reply validation failed',
+        });
+        await writeStore(store);
+        return res.status(400).json({ error: 'Webhook reply validation failed', issues: replyParsed.error.flatten() });
+      }
+      await appendCustomerReply(store, existingTarget, replyParsed.data.message, 'webhook');
+      recordWebhookLog(store, {
+        status: 201,
+        outcome: 'threaded_reply',
+        inquiryId: existingTarget.id,
+        inquiryStatus: existingTarget.status,
+        channel: existingTarget.channel || 'webhook',
+        latencyMs: Date.now() - startedAt,
+        payload: raw,
+      });
+      await writeStore(store);
+      broadcastSync('inquiries_updated', { actor: 'webhook' });
+      return res.status(201).json({
+        ok: true,
+        threaded: true,
+        inquiryId: existingTarget.id,
+        turnCount: existingTarget.thread.length,
+        status: existingTarget.status,
+        category: existingTarget.classification.category,
+        slaTargetHours: existingTarget.slaTargetHours,
+      });
+    }
+
     const normalized = {
       name: raw.name || raw.senderName || 'External Webhook Contact',
       email: raw.email || raw.from || '',
