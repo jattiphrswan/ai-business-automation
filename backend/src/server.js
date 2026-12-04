@@ -17,6 +17,8 @@ import {
   sanitizeUser,
   hasPermission,
   canAccessInquiry,
+  createSessionRecord,
+  isSessionExpired,
 } from './services/auth.js';
 
 const app = express();
@@ -140,6 +142,50 @@ const updatePermissionsSchema = z.object({
   permissions: z.record(z.boolean()).optional(),
 });
 
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required'),
+  newPassword: z.string().min(6, 'New password must be at least 6 characters').max(120),
+});
+
+const adminResetPasswordSchema = z.object({
+  newPassword: z.string().min(6, 'New password must be at least 6 characters').max(120),
+});
+
+// Login Brute-Force Rate Limiting (per IP + email)
+const LOGIN_MAX_ATTEMPTS = Math.max(1, Number(process.env.LOGIN_MAX_ATTEMPTS || 5));
+const LOGIN_WINDOW_MS = Math.max(1000, Number(process.env.LOGIN_WINDOW_MS || 15 * 60 * 1000));
+const loginFailures = new Map();
+
+function getLoginAttemptKey(req, email = '') {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  return `${ip}:${String(email).toLowerCase().trim()}`;
+}
+
+function getRateLimitStatus(key) {
+  const entry = loginFailures.get(key);
+  if (!entry) return { blocked: false, retryAfterSec: 0 };
+  if (Date.now() - entry.firstFailedAt > LOGIN_WINDOW_MS) {
+    loginFailures.delete(key);
+    return { blocked: false, retryAfterSec: 0 };
+  }
+  if (entry.count >= LOGIN_MAX_ATTEMPTS) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.firstFailedAt + LOGIN_WINDOW_MS - Date.now()) / 1000));
+    return { blocked: true, retryAfterSec };
+  }
+  return { blocked: false, retryAfterSec: 0 };
+}
+
+function recordFailedLoginAttempt(key) {
+  const now = Date.now();
+  const prev = loginFailures.get(key);
+  if (!prev || now - prev.firstFailedAt > LOGIN_WINDOW_MS) {
+    loginFailures.set(key, { count: 1, firstFailedAt: now });
+    return 1;
+  }
+  prev.count += 1;
+  return prev.count;
+}
+
 // Authentication & Authorization Helpers
 async function authenticate(req, res) {
   const header = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
@@ -151,12 +197,19 @@ async function authenticate(req, res) {
 
   const store = await readStore();
   const session = (store.sessions || []).find((s) => s.token === token);
+  if (session && isSessionExpired(session)) {
+    store.sessions = (store.sessions || []).filter((s) => !isSessionExpired(s));
+    await writeStore(store);
+    res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    return null;
+  }
+
   const user = session ? (store.users || []).find((u) => u.id === session.userId && u.active) : null;
   if (!user) {
     res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
     return null;
   }
-  return { store, user, token };
+  return { store, user, token, session };
 }
 
 function denyIfMissingPerm(user, perm, res, customMessage) {
@@ -172,21 +225,42 @@ app.post('/api/auth/login', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid login credentials', issues: parsed.error.flatten() });
   }
 
+  const attemptKey = getLoginAttemptKey(req, parsed.data.email);
+  const limitStatus = getRateLimitStatus(attemptKey);
+  if (limitStatus.blocked) {
+    res.setHeader('Retry-After', String(limitStatus.retryAfterSec));
+    return res.status(429).json({
+      error: `Too many failed login attempts. Try again in ${limitStatus.retryAfterSec} seconds.`,
+      retryAfterSec: limitStatus.retryAfterSec,
+    });
+  }
+
   const store = await readStore();
   const user = (store.users || []).find(
     (u) => u.email.toLowerCase() === parsed.data.email.toLowerCase()
   );
 
   if (!user || !user.active || !verifyPassword(parsed.data.password, user.passwordHash)) {
+    const count = recordFailedLoginAttempt(attemptKey);
+    if (count >= LOGIN_MAX_ATTEMPTS) {
+      const locked = getRateLimitStatus(attemptKey);
+      res.setHeader('Retry-After', String(locked.retryAfterSec));
+      return res.status(429).json({
+        error: `Too many failed login attempts. Account sign-in temporarily locked for ${locked.retryAfterSec} seconds.`,
+        retryAfterSec: locked.retryAfterSec,
+      });
+    }
     return res.status(401).json({ error: 'Invalid email or password (or account disabled).' });
   }
 
-  const token = `fp_sess_${crypto.randomBytes(24).toString('hex')}`;
-  store.sessions = [{ token, userId: user.id, createdAt: new Date().toISOString() }, ...(store.sessions || [])].slice(0, 100);
+  loginFailures.delete(attemptKey);
+  const activeSessions = (store.sessions || []).filter((s) => !isSessionExpired(s));
+  const newSession = createSessionRecord(user.id);
+  store.sessions = [newSession, ...activeSessions].slice(0, 100);
   logAudit(store, 'user_login', user.id, { email: user.email, actor: user.name, role: user.role });
   await writeStore(store);
 
-  res.json({ token, user: sanitizeUser(user) });
+  res.json({ token: newSession.token, expiresAt: newSession.expiresAt, user: sanitizeUser(user) });
 }));
 
 app.post('/api/auth/logout', wrap(async (req, res) => {
@@ -202,7 +276,33 @@ app.post('/api/auth/logout', wrap(async (req, res) => {
 app.get('/api/auth/me', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
-  res.json({ user: sanitizeUser(auth.user) });
+  res.json({ user: sanitizeUser(auth.user), expiresAt: auth.session?.expiresAt || null });
+}));
+
+app.post('/api/auth/change-password', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+
+  const parsed = changePasswordSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid password payload', issues: parsed.error.flatten() });
+  }
+
+  const { store, user, token } = auth;
+  if (!verifyPassword(parsed.data.currentPassword, user.passwordHash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+  if (parsed.data.currentPassword === parsed.data.newPassword) {
+    return res.status(400).json({ error: 'New password must be different from your current password.' });
+  }
+
+  user.passwordHash = hashPassword(parsed.data.newPassword);
+  // Revoke other active sessions for this user while keeping the current session signed in
+  store.sessions = (store.sessions || []).filter((s) => s.userId !== user.id || s.token === token);
+  logAudit(store, 'user_password_changed', user.id, { email: user.email, actor: user.name, role: user.role });
+  await writeStore(store);
+
+  res.json({ ok: true, message: 'Password updated successfully.' });
 }));
 
 // Active Operator Roster (for ticket assignment dropdowns)
@@ -306,6 +406,32 @@ app.patch('/api/users/:id/permissions', wrap(async (req, res) => {
   });
   await writeStore(store);
   res.json(sanitizeUser(target));
+}));
+
+app.post('/api/users/:id/reset-password', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to reset user passwords.')) return;
+
+  const parsed = adminResetPasswordSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid password payload', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const target = (store.users || []).find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'Staff user not found' });
+
+  target.passwordHash = hashPassword(parsed.data.newPassword);
+  // Revoke active sessions for the target user so the new password takes effect immediately
+  store.sessions = (store.sessions || []).filter((s) => s.userId !== target.id);
+  logAudit(store, 'user_password_reset', target.id, {
+    targetEmail: target.email,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  res.json({ ok: true, id: target.id, email: target.email });
 }));
 
 // System & Metrics

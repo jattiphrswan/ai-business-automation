@@ -425,6 +425,18 @@ function App() {
     title: string;
   }>({ name: '', email: '', password: '', role: 'employee', title: '' });
 
+  // Password Management & Session Expiry State
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [pwdForm, setPwdForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+  const [changingPwd, setChangingPwd] = useState(false);
+  const [pwdError, setPwdError] = useState<string | null>(null);
+
+  const [resetPwdTarget, setResetPwdTarget] = useState<AuthUser | null>(null);
+  const [resetPwdValue, setResetPwdValue] = useState('');
+  const [resettingPwd, setResettingPwd] = useState(false);
+  const [resetPwdError, setResetPwdError] = useState<string | null>(null);
+
   // Email Dispatch & Reject Modal State
   const [sendModalInquiry, setSendModalInquiry] = useState<Inquiry | null>(null);
   const [sendSuccessReceipt, setSendSuccessReceipt] = useState<string | null>(null);
@@ -496,6 +508,9 @@ function App() {
     }
     setAuthToken('');
     setCurrentUser(null);
+    setSessionExpiresAt(null);
+    setChangePwdOpen(false);
+    setResetPwdTarget(null);
     setInquiries([]);
     setContacts([]);
     setAuditLogs([]);
@@ -606,6 +621,7 @@ function App() {
         const data = await res.json();
         if (!cancelled && data.user) {
           setCurrentUser(data.user);
+          setSessionExpiresAt(data.expiresAt || null);
           await fetchData(false, authToken, data.user);
         }
       } catch {
@@ -638,6 +654,7 @@ function App() {
       }
       setAuthToken(data.token);
       setCurrentUser(data.user);
+      setSessionExpiresAt(data.expiresAt || null);
       setActiveTab('inquiries');
       setSelectedContactEmail(null);
       setFeedback({
@@ -719,6 +736,73 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingUserId(null);
+    }
+  }
+
+  async function handleChangePasswordSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setPwdError(null);
+    if (pwdForm.newPassword.length < 6) {
+      setPwdError('New password must be at least 6 characters.');
+      return;
+    }
+    if (pwdForm.newPassword !== pwdForm.confirmPassword) {
+      setPwdError('New password and confirmation do not match.');
+      return;
+    }
+
+    setChangingPwd(true);
+    try {
+      const res = await fetch(`${API}/api/auth/change-password`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({
+          currentPassword: pwdForm.currentPassword,
+          newPassword: pwdForm.newPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update password.');
+      setChangePwdOpen(false);
+      setPwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+      setFeedback({ text: 'Password updated cleanly (other sessions signed out).', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setPwdError((err as Error).message);
+    } finally {
+      setChangingPwd(false);
+    }
+  }
+
+  async function handleAdminResetPasswordSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!resetPwdTarget || !hasPerm('manageUsers')) return;
+    setResetPwdError(null);
+    if (resetPwdValue.trim().length < 6) {
+      setResetPwdError('Temporary password must be at least 6 characters.');
+      return;
+    }
+
+    setResettingPwd(true);
+    try {
+      const res = await fetch(`${API}/api/users/${resetPwdTarget.id}/reset-password`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ newPassword: resetPwdValue.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not reset user password.');
+      setFeedback({
+        text: `Password reset for ${resetPwdTarget.name}. Active sessions revoked.`,
+        type: 'success',
+      });
+      setResetPwdTarget(null);
+      setResetPwdValue('');
+      await fetchData();
+    } catch (err) {
+      setResetPwdError((err as Error).message);
+    } finally {
+      setResettingPwd(false);
     }
   }
 
@@ -1458,7 +1542,8 @@ function App() {
         t.startsWith('webhook_') ||
         t.startsWith('template_') ||
         t.startsWith('sla_') ||
-        t.startsWith('contact_'),
+        t.startsWith('contact_') ||
+        t.startsWith('user_'),
       collaboration: (t) => t.includes('assign') || t.includes('note') || t.includes('archive') || t.includes('restore'),
     };
 
@@ -1950,6 +2035,19 @@ function App() {
             <button className="btn-secondary" onClick={() => void fetchData(true)} disabled={loading}>
               <RefreshCw size={15} className={loading ? 'spin' : ''} />
               <span>Refresh</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setPwdError(null);
+                setPwdForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+                setChangePwdOpen(true);
+              }}
+              title="Change your password & inspect session"
+            >
+              <KeyRound size={15} />
+              <span>Password</span>
             </button>
             <button
               type="button"
@@ -3109,6 +3207,20 @@ function App() {
                           type="button"
                           className="btn-edit-draft"
                           disabled={isSelf || isSavingThis}
+                          onClick={() => {
+                            setResetPwdError(null);
+                            setResetPwdValue('');
+                            setResetPwdTarget(u);
+                          }}
+                        >
+                          <KeyRound size={12} />
+                          <span>Reset Password</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          disabled={isSelf || isSavingThis}
                           onClick={() => void handleUpdateUserAccess(u.id, { active: !u.active })}
                         >
                           <span>{u.active ? 'Suspend' : 'Reactivate'}</span>
@@ -3929,6 +4041,164 @@ function App() {
                   <span>{rejecting ? 'Rejecting...' : 'Confirm Rejection'}</span>
                 </button>
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* Change Own Password Modal */}
+        {changePwdOpen && (
+          <div className="modal-overlay" onClick={() => !changingPwd && setChangePwdOpen(false)}>
+            <div className="modal-container" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title">
+                  <KeyRound size={18} />
+                  <h3>Account Security &amp; Password</h3>
+                </div>
+                <button
+                  className="modal-close"
+                  onClick={() => !changingPwd && setChangePwdOpen(false)}
+                  disabled={changingPwd}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <form onSubmit={handleChangePasswordSubmit}>
+                <div className="modal-body">
+                  {sessionExpiresAt && (
+                    <div className="session-ttl-note">
+                      <Timer size={14} />
+                      <span>
+                        Active session expires: <strong>{new Date(sessionExpiresAt).toLocaleString()}</strong>
+                      </span>
+                    </div>
+                  )}
+
+                  {pwdError && (
+                    <div className="alert-banner error" style={{ marginBottom: 12 }}>
+                      <AlertTriangle size={16} />
+                      <span>{pwdError}</span>
+                    </div>
+                  )}
+
+                  <div className="login-form">
+                    <div className="form-group">
+                      <label htmlFor="pwd-current">Current Password</label>
+                      <input
+                        id="pwd-current"
+                        type="password"
+                        required
+                        autoComplete="current-password"
+                        value={pwdForm.currentPassword}
+                        onChange={(e) => setPwdForm({ ...pwdForm, currentPassword: e.target.value })}
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="pwd-new">New Password (min 6 characters)</label>
+                      <input
+                        id="pwd-new"
+                        type="password"
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={pwdForm.newPassword}
+                        onChange={(e) => setPwdForm({ ...pwdForm, newPassword: e.target.value })}
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="pwd-confirm">Confirm New Password</label>
+                      <input
+                        id="pwd-confirm"
+                        type="password"
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={pwdForm.confirmPassword}
+                        onChange={(e) => setPwdForm({ ...pwdForm, confirmPassword: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="btn-cancel"
+                    onClick={() => setChangePwdOpen(false)}
+                    disabled={changingPwd}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="btn-primary rules-save-btn" disabled={changingPwd}>
+                    <Save size={14} />
+                    <span>{changingPwd ? 'Updating...' : 'Update Password'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Admin Reset User Password Modal */}
+        {resetPwdTarget && (
+          <div className="modal-overlay" onClick={() => !resettingPwd && setResetPwdTarget(null)}>
+            <div className="modal-container" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title">
+                  <KeyRound size={18} />
+                  <h3>Reset Password: {resetPwdTarget.name}</h3>
+                </div>
+                <button
+                  className="modal-close"
+                  onClick={() => !resettingPwd && setResetPwdTarget(null)}
+                  disabled={resettingPwd}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <form onSubmit={handleAdminResetPasswordSubmit}>
+                <div className="modal-body">
+                  <p className="rule-desc" style={{ marginBottom: 12 }}>
+                    Set a new password for <strong>{resetPwdTarget.email}</strong>. All existing sessions for this user will be signed out immediately.
+                  </p>
+
+                  {resetPwdError && (
+                    <div className="alert-banner error" style={{ marginBottom: 12 }}>
+                      <AlertTriangle size={16} />
+                      <span>{resetPwdError}</span>
+                    </div>
+                  )}
+
+                  <div className="form-group">
+                    <label htmlFor="admin-reset-pwd">New Temporary Password</label>
+                    <input
+                      id="admin-reset-pwd"
+                      type="password"
+                      required
+                      minLength={6}
+                      placeholder="Min 6 characters"
+                      value={resetPwdValue}
+                      onChange={(e) => setResetPwdValue(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="modal-footer">
+                  <button
+                    type="button"
+                    className="btn-cancel"
+                    onClick={() => setResetPwdTarget(null)}
+                    disabled={resettingPwd}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="btn-primary rules-save-btn" disabled={resettingPwd}>
+                    <Save size={14} />
+                    <span>{resettingPwd ? 'Resetting...' : 'Confirm Password Reset'}</span>
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         )}

@@ -127,6 +127,30 @@ export function canAccessInquiry(user, inquiry) {
   return inquiry.assignee === user.name;
 }
 
+export function getSessionTtlMs() {
+  const overrideMs = Number(process.env.SESSION_TTL_MS);
+  if (Number.isFinite(overrideMs) && overrideMs > 0) return overrideMs;
+  const hours = Number(process.env.SESSION_TTL_HOURS || 24);
+  return (Number.isFinite(hours) && hours > 0 ? hours : 24) * 3600 * 1000;
+}
+
+export function isSessionExpired(session, nowMs = Date.now()) {
+  if (!session) return true;
+  if (!session.expiresAt) return false;
+  const expiresMs = Date.parse(session.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+}
+
+export function createSessionRecord(userId) {
+  const nowMs = Date.now();
+  return {
+    token: `fp_sess_${crypto.randomBytes(24).toString('hex')}`,
+    userId,
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + getSessionTtlMs()).toISOString(),
+  };
+}
+
 export function createDefaultUsers() {
   const now = new Date().toISOString();
   return [

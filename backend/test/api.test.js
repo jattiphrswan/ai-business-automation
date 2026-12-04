@@ -172,6 +172,87 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(meAfter.status, 401);
   });
 
+  it('supports password change, admin password reset, session TTL expiry, and login rate limiting', async () => {
+    const tempUser = await api('/api/users', 'POST', auth(adminToken), {
+      name: 'Taylor Security',
+      email: 'taylor@flowpilot.ai',
+      password: 'StartPass!1',
+      role: 'employee',
+      title: 'QA Specialist',
+    });
+    assert.equal(tempUser.status, 201);
+
+    const loginOne = await api('/api/auth/login', 'POST', {}, {
+      email: 'taylor@flowpilot.ai',
+      password: 'StartPass!1',
+    });
+    assert.equal(loginOne.status, 200);
+    assert.ok(loginOne.data.expiresAt);
+    const tokenOne = loginOne.data.token;
+
+    const tokenTwo = await loginAs('taylor@flowpilot.ai', 'StartPass!1');
+
+    // Wrong current password rejected
+    const badChange = await api('/api/auth/change-password', 'POST', auth(tokenOne), {
+      currentPassword: 'WrongPassword',
+      newPassword: 'UpdatedPass!2',
+    });
+    assert.equal(badChange.status, 401);
+
+    // Valid password change keeps current session (tokenOne) and revokes other sessions (tokenTwo)
+    const goodChange = await api('/api/auth/change-password', 'POST', auth(tokenOne), {
+      currentPassword: 'StartPass!1',
+      newPassword: 'UpdatedPass!2',
+    });
+    assert.equal(goodChange.status, 200);
+    assert.equal((await api('/api/auth/me', 'GET', auth(tokenOne))).status, 200);
+    assert.equal((await api('/api/auth/me', 'GET', auth(tokenTwo))).status, 401);
+
+    // Non-admin cannot reset another user's password
+    const forbiddenReset = await api(`/api/users/${tempUser.data.id}/reset-password`, 'POST', auth(sarahToken), {
+      newPassword: 'HackedPass!9',
+    });
+    assert.equal(forbiddenReset.status, 403);
+
+    // Admin resets Taylor's password and revokes active sessions
+    const adminReset = await api(`/api/users/${tempUser.data.id}/reset-password`, 'POST', auth(adminToken), {
+      newPassword: 'AdminReset!3',
+    });
+    assert.equal(adminReset.status, 200);
+    assert.equal((await api('/api/auth/me', 'GET', auth(tokenOne))).status, 401);
+
+    // New password works, and expired sessions are rejected cleanly
+    const loginThree = await api('/api/auth/login', 'POST', {}, {
+      email: 'taylor@flowpilot.ai',
+      password: 'AdminReset!3',
+    });
+    assert.equal(loginThree.status, 200);
+
+    const db = new DatabaseSync(tmpDb);
+    const row = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
+    const sessions = JSON.parse(row.value_json).map((s) =>
+      s.token === loginThree.data.token ? { ...s, expiresAt: new Date(Date.now() - 60000).toISOString() } : s
+    );
+    db.prepare("UPDATE settings SET value_json = ? WHERE key = 'sessions'").run(JSON.stringify(sessions));
+    db.close();
+
+    assert.equal((await api('/api/auth/me', 'GET', auth(loginThree.data.token))).status, 401);
+
+    // Brute-force login protection triggers HTTP 429 on 5th failed attempt for same account
+    for (let i = 0; i < 4; i++) {
+      const failAttempt = await api('/api/auth/login', 'POST', {}, {
+        email: 'taylor@flowpilot.ai',
+        password: 'BadGuessPassword',
+      });
+      assert.equal(failAttempt.status, 401);
+    }
+    const lockedAttempt = await api('/api/auth/login', 'POST', {}, {
+      email: 'taylor@flowpilot.ai',
+      password: 'BadGuessPassword',
+    });
+    assert.equal(lockedAttempt.status, 429);
+  });
+
   it('handles full inquiry -> edit variables -> approve -> mail dispatch flow', async () => {
     const created = await api('/api/inquiries', 'POST', auth(sarahToken), {
       name: 'Ada Lovelace',

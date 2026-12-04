@@ -2832,6 +2832,23 @@ button, input, textarea, select {
   line-height: 1.25;
 }
 
+.session-ttl-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid var(--border-color);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin-bottom: 14px;
+}
+
+.session-ttl-note strong {
+  color: var(--text-main);
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {
