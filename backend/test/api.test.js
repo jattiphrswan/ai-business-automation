@@ -12,6 +12,13 @@ const tmpSeed = path.resolve(import.meta.dirname, '../src/data/tmp_suite_seed.js
 const tmpDb = path.resolve(import.meta.dirname, '../src/data/tmp_suite_seed.db');
 
 let serverProc;
+let adminToken = '';
+let managerToken = '';
+let sarahToken = '';
+let marcusToken = '';
+let auditorToken = '';
+
+const auth = (token) => (token ? { Authorization: `Bearer ${token}` } : {});
 
 async function api(route, method = 'GET', headers = {}, body) {
   const res = await fetch(`${BASE}${route}`, {
@@ -21,6 +28,13 @@ async function api(route, method = 'GET', headers = {}, body) {
   });
   const data = await res.json().catch(() => ({}));
   return { status: res.status, data };
+}
+
+async function loginAs(email, password) {
+  const res = await api('/api/auth/login', 'POST', {}, { email, password });
+  assert.equal(res.status, 200, `Expected 200 login for ${email}, got ${res.status}`);
+  assert.ok(res.data.token);
+  return res.data.token;
 }
 
 async function waitForHealth() {
@@ -45,6 +59,11 @@ describe('FlowPilot Backend Integration Suite', () => {
       stdio: 'ignore',
     });
     await waitForHealth();
+    adminToken = await loginAs('admin@flowpilot.ai', 'Admin@123');
+    managerToken = await loginAs('manager@flowpilot.ai', 'Manager@123');
+    sarahToken = await loginAs('sarah@flowpilot.ai', 'Staff@123');
+    marcusToken = await loginAs('marcus@flowpilot.ai', 'Staff@123');
+    auditorToken = await loginAs('auditor@flowpilot.ai', 'Audit@123');
   });
 
   after(async () => {
@@ -63,20 +82,98 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(res.data.mailer.provider, 'simulated');
   });
 
-  it('enforces RBAC permissions across roles', async () => {
-    const auditorCreate = await api('/api/inquiries', 'POST', { 'x-actor-role': 'auditor' }, {
+  it('rejects unauthenticated requests and enforces position permissions', async () => {
+    const anon = await api('/api/inquiries');
+    assert.equal(anon.status, 401);
+
+    const anonDash = await api('/api/dashboard');
+    assert.equal(anonDash.status, 401);
+
+    const auditorCreate = await api('/api/inquiries', 'POST', auth(auditorToken), {
       name: 'Blocked User', email: 'b@test.com', subject: 'Hello world', message: 'Auditor should not create inquiries.',
     });
     assert.equal(auditorCreate.status, 403);
 
-    const agentRules = await api('/api/rules', 'PATCH', { 'x-actor-role': 'agent' }, {
+    const employeeRules = await api('/api/rules', 'PATCH', auth(sarahToken), {
       confidenceThreshold: 0.9, autoApproveLowRisk: true, slaHighPriorityHours: 2, slaNormalPriorityHours: 24, alwaysFlagCategories: ['billing'],
     });
-    assert.equal(agentRules.status, 403);
+    assert.equal(employeeRules.status, 403);
+  });
+
+  it('isolates employee data by default and allows Admin granular permission grants + logout revocation', async () => {
+    // Manager creates a support ticket auto-routed to Marcus Vance (Tech Ops)
+    const marcusTicket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Marcus Support Client',
+      email: 'support-client@example.com',
+      subject: 'API server bug timeout error',
+      message: 'We have a bug crash timeout in production API sync.',
+    });
+    assert.equal(marcusTicket.status, 201);
+    assert.equal(marcusTicket.data.assignee, 'Marcus Vance (Tech Ops)');
+
+    // Sarah (employee) cannot see Marcus's ticket, contacts, audit, or users
+    const sarahInbox = await api('/api/inquiries', 'GET', auth(sarahToken));
+    assert.equal(sarahInbox.status, 200);
+    assert.equal(sarahInbox.data.some((x) => x.id === marcusTicket.data.id), false);
+
+    const sarahPeekDraft = await api(`/api/inquiries/${marcusTicket.data.id}/draft`, 'PATCH', auth(sarahToken), {
+      draft: 'Unauthorized cross-employee edit attempt',
+    });
+    assert.equal(sarahPeekDraft.status, 403);
+
+    assert.equal((await api('/api/contacts', 'GET', auth(sarahToken))).status, 403);
+    assert.equal((await api('/api/audit', 'GET', auth(sarahToken))).status, 403);
+    assert.equal((await api('/api/webhooks', 'GET', auth(sarahToken))).status, 403);
+    assert.equal((await api('/api/users', 'GET', auth(sarahToken))).status, 403);
+
+    // Marcus CAN see his own assigned ticket
+    const marcusInbox = await api('/api/inquiries', 'GET', auth(marcusToken));
+    assert.equal(marcusInbox.status, 200);
+    assert.equal(marcusInbox.data.some((x) => x.id === marcusTicket.data.id), true);
+
+    // Admin grants viewAllTickets & viewContacts to Sarah
+    const granted = await api('/api/users/usr-emp-sarah/permissions', 'PATCH', auth(adminToken), {
+      permissions: { viewAllTickets: true, viewContacts: true },
+    });
+    assert.equal(granted.status, 200);
+    assert.equal(granted.data.permissions.viewAllTickets, true);
+    assert.equal(granted.data.permissions.viewContacts, true);
+
+    const sarahInboxNow = await api('/api/inquiries', 'GET', auth(sarahToken));
+    assert.equal(sarahInboxNow.data.some((x) => x.id === marcusTicket.data.id), true);
+    assert.equal((await api('/api/contacts', 'GET', auth(sarahToken))).status, 200);
+
+    // Admin resets Sarah back to strict employee defaults
+    const reset = await api('/api/users/usr-emp-sarah/permissions', 'PATCH', auth(adminToken), {
+      resetToRoleDefaults: true,
+    });
+    assert.equal(reset.status, 200);
+    assert.equal(reset.data.permissions.viewAllTickets, false);
+
+    // Admin creates a new employee, logs in, verifies /me, logs out -> token rejected with 401
+    const createdUser = await api('/api/users', 'POST', auth(adminToken), {
+      name: 'Jordan Lee',
+      email: 'jordan@flowpilot.ai',
+      password: 'Jordan@123',
+      role: 'employee',
+      title: 'Support Rep',
+    });
+    assert.equal(createdUser.status, 201);
+
+    const jordanToken = await loginAs('jordan@flowpilot.ai', 'Jordan@123');
+    const meBefore = await api('/api/auth/me', 'GET', auth(jordanToken));
+    assert.equal(meBefore.status, 200);
+    assert.equal(meBefore.data.user.email, 'jordan@flowpilot.ai');
+
+    const loggedOut = await api('/api/auth/logout', 'POST', auth(jordanToken));
+    assert.equal(loggedOut.status, 200);
+
+    const meAfter = await api('/api/auth/me', 'GET', auth(jordanToken));
+    assert.equal(meAfter.status, 401);
   });
 
   it('handles full inquiry -> edit variables -> approve -> mail dispatch flow', async () => {
-    const created = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+    const created = await api('/api/inquiries', 'POST', auth(sarahToken), {
       name: 'Ada Lovelace',
       email: 'ada@analytical.io',
       subject: 'Urgent refund request',
@@ -85,31 +182,31 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(created.status, 201);
     assert.equal(created.data.status, 'pending_approval');
 
-    const regenerated = await api(`/api/inquiries/${created.data.id}/regenerate`, 'POST', { 'x-actor-role': 'agent' }, {
+    const regenerated = await api(`/api/inquiries/${created.data.id}/regenerate`, 'POST', auth(sarahToken), {
       tone: 'empathetic',
     });
     assert.equal(regenerated.status, 200);
     assert.equal(regenerated.data.classification.method, 'rules-empathetic');
 
-    const auditorRegen = await api(`/api/inquiries/${created.data.id}/regenerate`, 'POST', { 'x-actor-role': 'auditor' }, {
+    const auditorRegen = await api(`/api/inquiries/${created.data.id}/regenerate`, 'POST', auth(auditorToken), {
       tone: 'concise',
     });
     assert.equal(auditorRegen.status, 403);
 
-    const edited = await api(`/api/inquiries/${created.data.id}/draft`, 'PATCH', { 'x-actor-role': 'agent' }, {
+    const edited = await api(`/api/inquiries/${created.data.id}/draft`, 'PATCH', auth(sarahToken), {
       draft: 'Hi {{name}}, refund for {{subject}} [{{refId}}] in {{category}} is approved.',
     });
     assert.equal(edited.status, 200);
     assert.equal(edited.data.isEdited, true);
 
-    const agentApprove = await api(`/api/approvals/${created.data.id}/approve`, 'POST', { 'x-actor-role': 'agent' }, {});
-    assert.equal(agentApprove.status, 403);
+    const employeeApprove = await api(`/api/approvals/${created.data.id}/approve`, 'POST', auth(sarahToken), {});
+    assert.equal(employeeApprove.status, 403);
 
-    const supApprove = await api(`/api/approvals/${created.data.id}/approve`, 'POST', { 'x-actor-role': 'supervisor' }, {});
-    assert.equal(supApprove.status, 200);
-    assert.equal(supApprove.data.status, 'approved');
+    const mgrApprove = await api(`/api/approvals/${created.data.id}/approve`, 'POST', auth(managerToken), {});
+    assert.equal(mgrApprove.status, 200);
+    assert.equal(mgrApprove.data.status, 'approved');
 
-    const sent = await api(`/api/inquiries/${created.data.id}/send`, 'POST', { 'x-actor-role': 'supervisor' }, {});
+    const sent = await api(`/api/inquiries/${created.data.id}/send`, 'POST', auth(managerToken), {});
     assert.equal(sent.status, 200);
     assert.equal(sent.data.status, 'sent');
     assert.equal(sent.data.delivery.provider, 'simulated');
@@ -118,18 +215,18 @@ describe('FlowPilot Backend Integration Suite', () => {
   });
 
   it('processes bulk approve and bulk send atomically', async () => {
-    const one = await api('/api/inquiries', 'POST', { 'x-actor-role': 'supervisor' }, {
+    const one = await api('/api/inquiries', 'POST', auth(managerToken), {
       name: 'Grace Hopper', email: 'grace@navy.mil', subject: 'Urgent outage report', message: 'System outage needs immediate review asap.',
     });
     assert.equal(one.data.status, 'pending_approval');
 
-    const bulkApprove = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+    const bulkApprove = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
       ids: [one.data.id], action: 'approve',
     });
     assert.equal(bulkApprove.status, 200);
     assert.equal(bulkApprove.data.processedCount, 1);
 
-    const bulkSend = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+    const bulkSend = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
       ids: [one.data.id], action: 'send',
     });
     assert.equal(bulkSend.status, 200);
@@ -137,7 +234,7 @@ describe('FlowPilot Backend Integration Suite', () => {
   });
 
   it('authenticates webhooks, logs errors, and rotates secrets', async () => {
-    const whInfo = await api('/api/webhooks', 'GET', { 'x-actor-role': 'supervisor' });
+    const whInfo = await api('/api/webhooks', 'GET', auth(adminToken));
     assert.equal(whInfo.status, 200);
 
     const unauthorized = await api('/api/webhooks/incoming', 'POST', { 'x-webhook-token': 'invalid' }, {
@@ -151,7 +248,7 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(ingested.status, 201);
     assert.equal(ingested.data.ok, true);
 
-    const rotated = await api('/api/webhooks/rotate', 'POST', { 'x-actor-role': 'supervisor' });
+    const rotated = await api('/api/webhooks/rotate', 'POST', auth(adminToken));
     assert.equal(rotated.status, 200);
     assert.ok(rotated.data.token.startsWith('fp_wh_'));
 
@@ -177,23 +274,23 @@ describe('FlowPilot Backend Integration Suite', () => {
     const { port } = receiver.address();
 
     try {
-      const agentAttempt = await api('/api/alerts', 'PATCH', { 'x-actor-role': 'agent' }, {
+      const empAttempt = await api('/api/alerts', 'PATCH', auth(sarahToken), {
         enabled: true, provider: 'slack', webhookUrl: `http://127.0.0.1:${port}/hook`,
         notifyOnHighPriority: true, notifyOnEscalation: true, notifyOnDispatch: false,
       });
-      assert.equal(agentAttempt.status, 403);
+      assert.equal(empAttempt.status, 403);
 
-      const saved = await api('/api/alerts', 'PATCH', { 'x-actor-role': 'supervisor' }, {
+      const saved = await api('/api/alerts', 'PATCH', auth(adminToken), {
         enabled: true, provider: 'slack', webhookUrl: `http://127.0.0.1:${port}/hook`,
         notifyOnHighPriority: true, notifyOnEscalation: true, notifyOnDispatch: false,
       });
       assert.equal(saved.status, 200);
 
-      const testRes = await api('/api/alerts/test', 'POST', { 'x-actor-role': 'supervisor' }, {});
+      const testRes = await api('/api/alerts/test', 'POST', auth(adminToken), {});
       assert.equal(testRes.status, 200);
       assert.equal(testRes.data.ok, true);
 
-      await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+      await api('/api/inquiries', 'POST', auth(sarahToken), {
         name: 'Alert Trigger', email: 'alert@test.io', subject: 'Urgent outage', message: 'Production outage urgent asap.',
       });
 
@@ -206,108 +303,108 @@ describe('FlowPilot Backend Integration Suite', () => {
   });
 
   it('assigns ticket ownership and stores private internal team notes', async () => {
-    const created = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+    const created = await api('/api/inquiries', 'POST', auth(managerToken), {
       name: 'Linus Torvalds', email: 'linus@kernel.org', subject: 'Login 2FA question', message: 'Need help resetting my account hardware key.',
     });
     assert.equal(created.status, 201);
 
-    const assigned = await api(`/api/inquiries/${created.data.id}/assign`, 'PATCH', { 'x-actor-role': 'agent' }, {
+    const assigned = await api(`/api/inquiries/${created.data.id}/assign`, 'PATCH', auth(managerToken), {
       assignee: 'Sarah Chen (Billing)',
     });
     assert.equal(assigned.status, 200);
     assert.equal(assigned.data.assignee, 'Sarah Chen (Billing)');
 
-    const noted = await api(`/api/inquiries/${created.data.id}/notes`, 'POST', { 'x-actor-role': 'supervisor' }, {
+    const noted = await api(`/api/inquiries/${created.data.id}/notes`, 'POST', auth(managerToken), {
       text: 'Verified customer domain ownership in CRM.',
     });
     assert.equal(noted.status, 201);
     assert.equal(noted.data.notes.length, 1);
-    assert.equal(noted.data.notes[0].author, 'Lead Supervisor');
+    assert.equal(noted.data.notes[0].author, 'Operations Manager');
 
-    const auditorNote = await api(`/api/inquiries/${created.data.id}/notes`, 'POST', { 'x-actor-role': 'auditor' }, {
+    const auditorNote = await api(`/api/inquiries/${created.data.id}/notes`, 'POST', auth(auditorToken), {
       text: 'Should be blocked.',
     });
     assert.equal(auditorNote.status, 403);
   });
 
   it('auto-routes new inquiries by category and supports bulk assignment', async () => {
-    const billing = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+    const billing = await api('/api/inquiries', 'POST', auth(sarahToken), {
       name: 'Auto Route Customer', email: 'route@test.io', subject: 'Invoice copy please', message: 'Can you send me the March billing invoice copy?',
     });
     assert.equal(billing.status, 201);
     assert.equal(billing.data.classification.category, 'billing');
     assert.equal(billing.data.assignee, 'Sarah Chen (Billing)');
 
-    const bulkAssign = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+    const bulkAssign = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
       ids: [billing.data.id], action: 'assign', assignee: 'Marcus Vance (Tech Ops)',
     });
     assert.equal(bulkAssign.status, 200);
     assert.equal(bulkAssign.data.processedCount, 1);
 
-    const list = await api('/api/inquiries');
+    const list = await api('/api/inquiries', 'GET', auth(managerToken));
     const updated = list.data.find((x) => x.id === billing.data.id);
     assert.equal(updated.assignee, 'Marcus Vance (Tech Ops)');
   });
 
   it('archives and restores tickets singly and in bulk while updating metrics', async () => {
-    const created = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+    const created = await api('/api/inquiries', 'POST', auth(managerToken), {
       name: 'Archive Tester', email: 'arch@test.io', subject: 'Completed question', message: 'Thanks for resolving this question quickly.',
     });
     assert.equal(created.status, 201);
 
-    const beforeDash = await api('/api/dashboard');
-    const auditorArchive = await api(`/api/inquiries/${created.data.id}/archive`, 'PATCH', { 'x-actor-role': 'auditor' }, {
+    const beforeDash = await api('/api/dashboard', 'GET', auth(managerToken));
+    const auditorArchive = await api(`/api/inquiries/${created.data.id}/archive`, 'PATCH', auth(auditorToken), {
       archived: true,
     });
     assert.equal(auditorArchive.status, 403);
 
-    const archived = await api(`/api/inquiries/${created.data.id}/archive`, 'PATCH', { 'x-actor-role': 'agent' }, {
+    const archived = await api(`/api/inquiries/${created.data.id}/archive`, 'PATCH', auth(managerToken), {
       archived: true,
     });
     assert.equal(archived.status, 200);
     assert.ok(archived.data.archivedAt);
 
-    const afterArchDash = await api('/api/dashboard');
+    const afterArchDash = await api('/api/dashboard', 'GET', auth(managerToken));
     assert.equal(afterArchDash.data.total, beforeDash.data.total - 1);
     assert.equal(afterArchDash.data.archived, beforeDash.data.archived + 1);
 
-    const restored = await api('/api/inquiries/bulk', 'POST', { 'x-actor-role': 'supervisor' }, {
+    const restored = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
       ids: [created.data.id], action: 'restore',
     });
     assert.equal(restored.status, 200);
     assert.equal(restored.data.processedCount, 1);
 
-    const afterRestoreDash = await api('/api/dashboard');
+    const afterRestoreDash = await api('/api/dashboard', 'GET', auth(managerToken));
     assert.equal(afterRestoreDash.data.total, beforeDash.data.total);
   });
 
   it('creates and deletes custom quick response templates with RBAC enforcement', async () => {
-    const initial = await api('/api/templates');
+    const initial = await api('/api/templates', 'GET', auth(sarahToken));
     assert.equal(initial.status, 200);
     assert.ok(initial.data.length >= 5);
 
-    const auditorCreate = await api('/api/templates', 'POST', { 'x-actor-role': 'auditor' }, {
+    const auditorCreate = await api('/api/templates', 'POST', auth(auditorToken), {
       name: 'Blocked', category: 'general', text: 'Auditors cannot create templates.',
     });
     assert.equal(auditorCreate.status, 403);
 
-    const agentCreated = await api('/api/templates', 'POST', { 'x-actor-role': 'agent' }, {
+    const empCreated = await api('/api/templates', 'POST', auth(sarahToken), {
       name: 'SSO Help', category: 'account', text: 'Hi {{name}}, please share your IdP metadata XML.',
     });
-    assert.equal(agentCreated.status, 201);
-    const createdItem = agentCreated.data.find((t) => t.name === 'SSO Help');
+    assert.equal(empCreated.status, 201);
+    const createdItem = empCreated.data.find((t) => t.name === 'SSO Help');
     assert.ok(createdItem);
 
-    const agentDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', { 'x-actor-role': 'agent' });
-    assert.equal(agentDelete.status, 403);
+    const empDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', auth(sarahToken));
+    assert.equal(empDelete.status, 403);
 
-    const supDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', { 'x-actor-role': 'supervisor' });
-    assert.equal(supDelete.status, 200);
-    assert.equal(supDelete.data.some((t) => t.id === createdItem.id), false);
+    const mgrDelete = await api(`/api/templates/${createdItem.id}`, 'DELETE', auth(managerToken));
+    assert.equal(mgrDelete.status, 200);
+    assert.equal(mgrDelete.data.some((t) => t.id === createdItem.id), false);
   });
 
   it('detects SLA breaches and dispatches sweep alert when overdue tickets exist', async () => {
-    const overdue = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+    const overdue = await api('/api/inquiries', 'POST', auth(managerToken), {
       name: 'Overdue Client', email: 'sla@test.io', subject: 'Urgent production timeout', message: 'Production gateway outage urgent asap.',
     });
     assert.equal(overdue.status, 201);
@@ -318,12 +415,12 @@ describe('FlowPilot Backend Integration Suite', () => {
     db.prepare('UPDATE inquiries SET sla_deadline = ? WHERE id = ?').run(pastDeadline, overdue.data.id);
     db.close();
 
-    const breaches = await api('/api/sla/breaches');
+    const breaches = await api('/api/sla/breaches', 'GET', auth(managerToken));
     assert.equal(breaches.status, 200);
     assert.ok(breaches.data.breachedCount >= 1);
     assert.ok(breaches.data.breachedInquiries.some((x) => x.id === overdue.data.id));
 
-    const auditorScan = await api('/api/sla/scan', 'POST', { 'x-actor-role': 'auditor' });
+    const auditorScan = await api('/api/sla/scan', 'POST', auth(auditorToken));
     assert.equal(auditorScan.status, 403);
 
     const received = [];
@@ -340,12 +437,12 @@ describe('FlowPilot Backend Integration Suite', () => {
     const { port } = receiver.address();
 
     try {
-      await api('/api/alerts', 'PATCH', { 'x-actor-role': 'supervisor' }, {
+      await api('/api/alerts', 'PATCH', auth(adminToken), {
         enabled: true, provider: 'slack', webhookUrl: `http://127.0.0.1:${port}/sla`,
         notifyOnHighPriority: true, notifyOnEscalation: true, notifyOnDispatch: false,
       });
 
-      const scan = await api('/api/sla/scan', 'POST', { 'x-actor-role': 'supervisor' });
+      const scan = await api('/api/sla/scan', 'POST', auth(managerToken));
       assert.equal(scan.status, 200);
       assert.equal(scan.data.alertDispatched, true);
       assert.equal(received.length, 1);
@@ -356,16 +453,16 @@ describe('FlowPilot Backend Integration Suite', () => {
   });
 
   it('updates CRM contact tier to VIP and auto-escalates future routine tickets', async () => {
-    const contacts = await api('/api/contacts');
+    const contacts = await api('/api/contacts', 'GET', auth(managerToken));
     const target = contacts.data.find((c) => c.email === 'ada@analytical.io');
     assert.ok(target);
 
-    const auditorEdit = await api(`/api/contacts/${target.id}`, 'PATCH', { 'x-actor-role': 'auditor' }, {
+    const auditorEdit = await api(`/api/contacts/${target.id}`, 'PATCH', auth(auditorToken), {
       tier: 'vip',
     });
     assert.equal(auditorEdit.status, 403);
 
-    const upgraded = await api(`/api/contacts/${target.id}`, 'PATCH', { 'x-actor-role': 'agent' }, {
+    const upgraded = await api(`/api/contacts/${target.id}`, 'PATCH', auth(managerToken), {
       tier: 'vip',
       company: 'Analytical Engine Ltd',
       notes: 'Annual enterprise contract',
@@ -375,7 +472,7 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(upgraded.data.company, 'Analytical Engine Ltd');
 
     // Routine non-urgent message from a VIP contact should auto-escalate to high priority & approval queue
-    const vipTicket = await api('/api/inquiries', 'POST', { 'x-actor-role': 'agent' }, {
+    const vipTicket = await api('/api/inquiries', 'POST', auth(managerToken), {
       name: 'Ada Lovelace',
       email: 'ada@analytical.io',
       subject: 'Quick general question',
@@ -387,16 +484,16 @@ describe('FlowPilot Backend Integration Suite', () => {
   });
 
   it('filters audit trail events by type, actor role, and search query', async () => {
-    const byType = await api('/api/audit?type=contact_updated');
+    const byType = await api('/api/audit?type=contact_updated', 'GET', auth(auditorToken));
     assert.equal(byType.status, 200);
     assert.ok(byType.data.length >= 1);
     assert.ok(byType.data.every((entry) => entry.type === 'contact_updated'));
 
-    const byRoleAndQuery = await api('/api/audit?type=contact_updated&role=agent&q=ada@analytical.io');
+    const byRoleAndQuery = await api('/api/audit?type=contact_updated&role=manager&q=ada@analytical.io', 'GET', auth(auditorToken));
     assert.equal(byRoleAndQuery.status, 200);
     assert.ok(byRoleAndQuery.data.length >= 1);
 
-    const noMatch = await api('/api/audit?role=auditor&q=nonexistent_xyz_999');
+    const noMatch = await api('/api/audit?role=auditor&q=nonexistent_xyz_999', 'GET', auth(auditorToken));
     assert.equal(noMatch.status, 200);
     assert.equal(noMatch.data.length, 0);
   });

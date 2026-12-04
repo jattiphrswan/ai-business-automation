@@ -10,6 +10,14 @@ import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorag
 import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus } from './services/mailer.js';
 import { sendAlertNotification } from './services/alerts.js';
+import {
+  ROLE_DEFAULT_PERMISSIONS,
+  hashPassword,
+  verifyPassword,
+  sanitizeUser,
+  hasPermission,
+  canAccessInquiry,
+} from './services/auth.js';
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
@@ -112,19 +120,193 @@ const bulkSchema = z.object({
   assignee: z.string().trim().max(80).optional(),
 });
 
-const VALID_ROLES = new Set(['supervisor', 'agent', 'auditor']);
+const loginSchema = z.object({
+  email: z.string().trim().email('Valid email is required'),
+  password: z.string().min(1, 'Password is required'),
+});
 
-// Actor Role Helper (RBAC)
-function getActor(req) {
-  const rawRole = typeof req.headers['x-actor-role'] === 'string' ? req.headers['x-actor-role'].toLowerCase() : 'supervisor';
-  const role = VALID_ROLES.has(rawRole) ? rawRole : 'auditor';
-  const defaultName =
-    role === 'supervisor' ? 'Lead Supervisor' : role === 'agent' ? 'Tier-1 Agent' : 'Compliance Auditor';
-  const name = typeof req.headers['x-actor-name'] === 'string' && req.headers['x-actor-name'].trim()
-    ? req.headers['x-actor-name'].trim().slice(0, 80)
-    : defaultName;
-  return { role, name };
+const createUserSchema = z.object({
+  name: z.string().trim().min(2, 'Name is required').max(80),
+  email: z.string().trim().email('Valid email is required').max(160),
+  password: z.string().min(6, 'Password must be at least 6 characters').max(120),
+  role: z.enum(['admin', 'manager', 'employee', 'auditor']),
+  title: z.string().trim().max(80).optional(),
+});
+
+const updatePermissionsSchema = z.object({
+  role: z.enum(['admin', 'manager', 'employee', 'auditor']).optional(),
+  active: z.boolean().optional(),
+  resetToRoleDefaults: z.boolean().optional(),
+  permissions: z.record(z.boolean()).optional(),
+});
+
+// Authentication & Authorization Helpers
+async function authenticate(req, res) {
+  const header = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return null;
+  }
+
+  const store = await readStore();
+  const session = (store.sessions || []).find((s) => s.token === token);
+  const user = session ? (store.users || []).find((u) => u.id === session.userId && u.active) : null;
+  if (!user) {
+    res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
+    return null;
+  }
+  return { store, user, token };
 }
+
+function denyIfMissingPerm(user, perm, res, customMessage) {
+  if (hasPermission(user, perm)) return false;
+  res.status(403).json({ error: customMessage || `Permission "${perm}" is required for this action.` });
+  return true;
+}
+
+// Public Auth Routes
+app.post('/api/auth/login', wrap(async (req, res) => {
+  const parsed = loginSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid login credentials', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const user = (store.users || []).find(
+    (u) => u.email.toLowerCase() === parsed.data.email.toLowerCase()
+  );
+
+  if (!user || !user.active || !verifyPassword(parsed.data.password, user.passwordHash)) {
+    return res.status(401).json({ error: 'Invalid email or password (or account disabled).' });
+  }
+
+  const token = `fp_sess_${crypto.randomBytes(24).toString('hex')}`;
+  store.sessions = [{ token, userId: user.id, createdAt: new Date().toISOString() }, ...(store.sessions || [])].slice(0, 100);
+  logAudit(store, 'user_login', user.id, { email: user.email, actor: user.name, role: user.role });
+  await writeStore(store);
+
+  res.json({ token, user: sanitizeUser(user) });
+}));
+
+app.post('/api/auth/logout', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user, token } = auth;
+  store.sessions = (store.sessions || []).filter((s) => s.token !== token);
+  logAudit(store, 'user_logout', user.id, { email: user.email, actor: user.name, role: user.role });
+  await writeStore(store);
+  res.json({ ok: true });
+}));
+
+app.get('/api/auth/me', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json({ user: sanitizeUser(auth.user) });
+}));
+
+// Active Operator Roster (for ticket assignment dropdowns)
+app.get('/api/team', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const team = (auth.store.users || [])
+    .filter((u) => u.active && u.role !== 'auditor')
+    .map((u) => ({ id: u.id, name: u.name, role: u.role }));
+  res.json(team);
+}));
+
+// Admin Team & Permission Management
+app.get('/api/users', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to view team accounts.')) return;
+  res.json((auth.store.users || []).map(sanitizeUser));
+}));
+
+app.post('/api/users', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to create staff accounts.')) return;
+
+  const parsed = createUserSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid user details', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const emailLower = parsed.data.email.toLowerCase();
+  if ((store.users || []).some((u) => u.email.toLowerCase() === emailLower)) {
+    return res.status(409).json({ error: 'An account with this email already exists.' });
+  }
+
+  const newUser = {
+    id: crypto.randomUUID(),
+    name: parsed.data.name,
+    email: parsed.data.email,
+    role: parsed.data.role,
+    ...(parsed.data.title ? { title: parsed.data.title } : {}),
+    active: true,
+    passwordHash: hashPassword(parsed.data.password),
+    permissions: { ...ROLE_DEFAULT_PERMISSIONS[parsed.data.role] },
+    createdAt: new Date().toISOString(),
+  };
+
+  store.users.push(newUser);
+  logAudit(store, 'user_created', newUser.id, {
+    targetEmail: newUser.email,
+    targetRole: newUser.role,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  res.status(201).json(sanitizeUser(newUser));
+}));
+
+app.patch('/api/users/:id/permissions', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to change permissions.')) return;
+
+  const parsed = updatePermissionsSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid permission payload', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const target = (store.users || []).find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'Staff user not found' });
+
+  if (target.id === user.id && parsed.data.active === false) {
+    return res.status(400).json({ error: 'You cannot deactivate your own active Admin account.' });
+  }
+
+  if (parsed.data.role && parsed.data.role !== target.role) {
+    target.role = parsed.data.role;
+    target.permissions = { ...ROLE_DEFAULT_PERMISSIONS[parsed.data.role] };
+  }
+  if (parsed.data.resetToRoleDefaults) {
+    target.permissions = { ...ROLE_DEFAULT_PERMISSIONS[target.role] };
+  }
+  if (parsed.data.permissions) {
+    target.permissions = { ...(target.permissions || {}), ...parsed.data.permissions };
+  }
+  if (parsed.data.active !== undefined) {
+    target.active = parsed.data.active;
+    if (!target.active) {
+      store.sessions = (store.sessions || []).filter((s) => s.userId !== target.id);
+    }
+  }
+
+  logAudit(store, 'user_permissions_updated', target.id, {
+    targetEmail: target.email,
+    targetRole: target.role,
+    active: target.active,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  res.json(sanitizeUser(target));
+}));
 
 // System & Metrics
 app.get('/api/health', wrap(async (_req, res) => {
@@ -137,9 +319,12 @@ app.get('/api/health', wrap(async (_req, res) => {
   });
 }));
 
-app.get('/api/dashboard', wrap(async (_req, res) => {
-  const store = await readStore();
-  const active = store.inquiries.filter((item) => !item.archivedAt);
+app.get('/api/dashboard', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  const visible = store.inquiries.filter((item) => canAccessInquiry(user, item));
+  const active = visible.filter((item) => !item.archivedAt);
   const pending = active.filter((item) => item.status === 'pending_approval').length;
   const approved = active.filter((item) => item.status === 'approved').length;
   const sent = active.filter((item) => item.status === 'sent').length;
@@ -148,26 +333,36 @@ app.get('/api/dashboard', wrap(async (_req, res) => {
     pending,
     approved,
     sent,
-    archived: store.inquiries.length - active.length,
-    contacts: store.contacts.length,
+    archived: visible.length - active.length,
+    contacts: hasPermission(user, 'viewContacts') ? store.contacts.length : 0,
   });
 }));
 
-// Inquiries & Contacts & Audit
-app.get('/api/inquiries', wrap(async (_req, res) => res.json((await readStore()).inquiries)));
-app.get('/api/contacts', wrap(async (_req, res) => res.json((await readStore()).contacts)));
+// Inquiries & Contacts & Audit (Protected & Scoped by Permissions)
+app.get('/api/inquiries', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(auth.store.inquiries.filter((item) => canAccessInquiry(auth.user, item)));
+}));
+
+app.get('/api/contacts', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'viewContacts', res, 'CRM directory access is restricted for your account.')) return;
+  res.json(auth.store.contacts);
+}));
 
 // Update CRM Contact Tier, Company & Notes
 app.patch('/api/contacts/:id', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot modify CRM contacts.' });
-  }
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'editContacts', res, 'Editing CRM contacts requires permission.')) return;
+
   const parsed = contactUpdateSchema.safeParse(req.body || {});
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid contact profile', issues: parsed.error.flatten() });
   }
-  const store = await readStore();
+  const { store, user } = auth;
   const contact = store.contacts.find((c) => c.id === req.params.id);
   if (!contact) return res.status(404).json({ error: 'Contact not found' });
 
@@ -185,23 +380,31 @@ app.patch('/api/contacts/:id', wrap(async (req, res) => {
   logAudit(store, 'contact_updated', contact.id, {
     email: contact.email,
     tier: contact.tier,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
   await writeStore(store);
   res.json(contact);
 }));
-app.get('/api/approvals', wrap(async (_req, res) => {
-  const store = await readStore();
-  res.json(store.inquiries.filter((item) => !item.archivedAt && item.status === 'pending_approval'));
+
+app.get('/api/approvals', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(
+    auth.store.inquiries.filter((item) => !item.archivedAt && item.status === 'pending_approval' && canAccessInquiry(auth.user, item))
+  );
 }));
+
 app.get('/api/audit', wrap(async (req, res) => {
-  const store = await readStore();
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'viewAudit', res, 'Compliance audit logs require audit view permission.')) return;
+
   const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
   const roleFilter = typeof req.query.role === 'string' ? req.query.role.trim().toLowerCase() : '';
   const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
-  const filtered = store.audit.filter((entry) => {
+  const filtered = auth.store.audit.filter((entry) => {
     if (typeFilter && typeFilter !== 'all' && !entry.type.toLowerCase().includes(typeFilter)) return false;
     if (roleFilter && roleFilter !== 'all') {
       const entryRole = String(entry.detail?.role || '').toLowerCase();
@@ -216,48 +419,57 @@ app.get('/api/audit', wrap(async (req, res) => {
 
   res.json(filtered);
 }));
-app.get('/api/rules', wrap(async (_req, res) => res.json((await readStore()).rules)));
-app.get('/api/templates', wrap(async (_req, res) => res.json((await readStore()).templates)));
+
+app.get('/api/rules', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(auth.store.rules);
+}));
+
+app.get('/api/templates', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(auth.store.templates);
+}));
 
 // Quick Response Templates Manager
 app.post('/api/templates', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot create templates.' });
-  }
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'editDrafts', res, 'Creating response templates requires draft permission.')) return;
+
   const parsed = templateSchema.safeParse(req.body || {});
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid template fields', issues: parsed.error.flatten() });
   }
-  const store = await readStore();
+  const { store, user } = auth;
   const created = { id: crypto.randomUUID(), ...parsed.data };
   store.templates = [created, ...(store.templates || [])];
-  logAudit(store, 'template_created', created.id, { name: created.name, category: created.category, actor: actor.name, role: actor.role });
+  logAudit(store, 'template_created', created.id, { name: created.name, category: created.category, actor: user.name, role: user.role });
   await writeStore(store);
   res.status(201).json(store.templates);
 }));
 
 app.delete('/api/templates/:id', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to delete response templates.' });
-  }
-  const store = await readStore();
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Deleting team templates requires rules management permission.')) return;
+
+  const { store, user } = auth;
   const exists = (store.templates || []).some((t) => t.id === req.params.id);
   if (!exists) return res.status(404).json({ error: 'Template not found' });
 
   store.templates = store.templates.filter((t) => t.id !== req.params.id);
-  logAudit(store, 'template_deleted', req.params.id, { actor: actor.name, role: actor.role });
+  logAudit(store, 'template_deleted', req.params.id, { actor: user.name, role: user.role });
   await writeStore(store);
   res.json(store.templates);
 }));
 
-// Update Automation Rules & SLA Thresholds (Supervisor only)
+// Update Automation Rules & SLA Thresholds
 app.patch('/api/rules', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to change automation rules or SLA thresholds.' });
-  }
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Updating automation rules requires rules permission.')) return;
 
   const body = req.body?.reset ? DEFAULT_RULES : req.body;
   const parsed = rulesSchema.safeParse(body);
@@ -265,12 +477,12 @@ app.patch('/api/rules', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid rule configuration', issues: parsed.error.flatten() });
   }
 
-  const store = await readStore();
+  const { store, user } = auth;
   store.rules = parsed.data;
   logAudit(store, 'rules_updated', 'automation-rules', {
     ...parsed.data,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
   await writeStore(store);
   res.json(store.rules);
@@ -305,54 +517,58 @@ async function fireRuleAlert(store, eventType, inquiry) {
 }
 
 app.get('/api/alerts', wrap(async (req, res) => {
-  const actor = getActor(req);
-  const store = await readStore();
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
   const alerts = store.alerts || DEFAULT_ALERTS;
+  const canManage = hasPermission(user, 'manageRules');
   res.json({
     ...alerts,
-    webhookUrl: actor.role === 'supervisor' ? alerts.webhookUrl : maskWebhookUrl(alerts.webhookUrl),
-    isMasked: actor.role !== 'supervisor',
+    webhookUrl: canManage ? alerts.webhookUrl : maskWebhookUrl(alerts.webhookUrl),
+    isMasked: !canManage,
   });
 }));
 
 app.patch('/api/alerts', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to configure team alerts.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageRules', res, 'Rule management permission is required to configure team alerts.')) {
+    return;
   }
   const parsed = alertsSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid alert configuration', issues: parsed.error.flatten() });
   }
-  const store = await readStore();
   store.alerts = parsed.data;
   logAudit(store, 'alerts_updated', 'alerts-config', {
     enabled: parsed.data.enabled,
     provider: parsed.data.provider,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
   await writeStore(store);
   res.json({ ...store.alerts, isMasked: false });
 }));
 
 app.post('/api/alerts/test', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to send test alerts.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageRules', res, 'Rule management permission is required to send test alerts.')) {
+    return;
   }
-  const store = await readStore();
   const config = req.body?.webhookUrl ? { ...store.alerts, ...req.body } : store.alerts;
   if (!config?.webhookUrl) {
     return res.status(400).json({ error: 'Enter a webhook URL before testing alert delivery.' });
   }
   const result = await sendAlertNotification(config, 'test_alert', {
-    message: `Test notification triggered by ${actor.name}`,
+    message: `Test notification triggered by ${user.name}`,
   }, true);
   if (!result.sent) {
     return res.status(502).json({ error: result.error || 'Alert destination rejected test notification.' });
   }
-  logAudit(store, 'alert_test_sent', 'alerts-config', { provider: config.provider, actor: actor.name });
+  logAudit(store, 'alert_test_sent', 'alerts-config', { provider: config.provider, actor: user.name });
   await writeStore(store);
   res.json({ ok: true, status: result.status });
 }));
@@ -399,19 +615,28 @@ function computeSlaSnapshot(store) {
   };
 }
 
-app.get('/api/sla/breaches', wrap(async (_req, res) => {
-  const store = await readStore();
-  res.json(computeSlaSnapshot(store));
+app.get('/api/sla/breaches', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  const scopedStore = hasPermission(user, 'viewAllTickets')
+    ? store
+    : { ...store, inquiries: store.inquiries.filter((item) => canAccessInquiry(user, item)) };
+  res.json(computeSlaSnapshot(scopedStore));
 }));
 
 app.post('/api/sla/scan', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot trigger SLA sweeps.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Operator permission is required to trigger SLA sweeps.')) {
+    return;
   }
 
-  const store = await readStore();
-  const snapshot = computeSlaSnapshot(store);
+  const scopedStore = hasPermission(user, 'viewAllTickets')
+    ? store
+    : { ...store, inquiries: store.inquiries.filter((item) => canAccessInquiry(user, item)) };
+  const snapshot = computeSlaSnapshot(scopedStore);
   const alerts = store.alerts || DEFAULT_ALERTS;
   let alertDispatched = false;
   let alertError = null;
@@ -431,8 +656,8 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
     breachedCount: snapshot.breachedCount,
     atRiskCount: snapshot.atRiskCount,
     alertDispatched,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
   await writeStore(store);
 
@@ -526,9 +751,11 @@ async function ingestInquiry(store, data, source = 'ui') {
 // Create Inquiry (Intake -> AI Analyze & Draft -> Local CRM Upsert)
 app.post('/api/inquiries', async (req, res, next) => {
   try {
-    const actor = getActor(req);
-    if (actor.role === 'auditor') {
-      return res.status(403).json({ error: 'Auditors have read-only access and cannot create inquiries.' });
+    const auth = await authenticate(req, res);
+    if (!auth) return;
+    const { store, user } = auth;
+    if (denyIfMissingPerm(user, 'createInquiries', res, 'Permission to create inquiries is required.')) {
+      return;
     }
 
     const parsed = inquirySchema.safeParse(req.body);
@@ -536,8 +763,10 @@ app.post('/api/inquiries', async (req, res, next) => {
       return res.status(400).json({ error: 'Validation failed', issues: parsed.error.flatten() });
     }
 
-    const store = await readStore();
     const inquiry = await ingestInquiry(store, parsed.data, 'ui');
+    if (!inquiry.assignee && !hasPermission(user, 'viewAllTickets')) {
+      inquiry.assignee = user.name;
+    }
     await writeStore(store);
     res.status(201).json(inquiry);
   } catch (err) {
@@ -547,9 +776,11 @@ app.post('/api/inquiries', async (req, res, next) => {
 
 // Edit Draft Before Approval
 app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot modify drafts.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Draft editing permission is required.')) {
+    return;
   }
 
   const parsed = draftEditSchema.safeParse(req.body);
@@ -557,10 +788,12 @@ app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid draft content', issues: parsed.error.flatten() });
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
   if (inquiry.status === 'approved' || inquiry.status === 'sent') {
     return res.status(400).json({ error: 'Cannot edit an already approved or sent response' });
   }
@@ -569,16 +802,18 @@ app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
   inquiry.updatedAt = new Date().toISOString();
   inquiry.isEdited = true;
 
-  logAudit(store, 'draft_edited', inquiry.id, { actor: actor.name, role: actor.role });
+  logAudit(store, 'draft_edited', inquiry.id, { actor: user.name, role: user.role });
   await writeStore(store);
   res.json(inquiry);
 }));
 
 // Regenerate Draft with Chosen Tone
 app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot regenerate drafts.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Draft editing permission is required.')) {
+    return;
   }
 
   const parsed = regenerateSchema.safeParse(req.body || {});
@@ -586,10 +821,12 @@ app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid tone option', issues: parsed.error.flatten() });
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
   if (inquiry.status === 'approved' || inquiry.status === 'sent') {
     return res.status(400).json({ error: 'Cannot regenerate an already approved or sent response' });
   }
@@ -602,8 +839,8 @@ app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
   logAudit(store, 'draft_regenerated', inquiry.id, {
     tone: parsed.data.tone,
     method: result.method,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
 
   await writeStore(store);
@@ -612,9 +849,11 @@ app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
 
 // Assign Ticket Owner
 app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot assign tickets.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'assignTickets', res, 'Ticket assignment permission is required.')) {
+    return;
   }
 
   const parsed = assignSchema.safeParse(req.body || {});
@@ -622,9 +861,11 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid assignee', issues: parsed.error.flatten() });
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
 
   const nextAssignee = parsed.data.assignee || '';
   if (nextAssignee) {
@@ -636,8 +877,8 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
 
   logAudit(store, 'ticket_assigned', inquiry.id, {
     assignee: nextAssignee || 'unassigned',
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
 
   await writeStore(store);
@@ -646,9 +887,11 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
 
 // Add Internal Team Note (Private to operators, never dispatched to customers)
 app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot post notes.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Operator permission is required to post notes.')) {
+    return;
   }
 
   const parsed = noteSchema.safeParse(req.body || {});
@@ -656,14 +899,16 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid note content', issues: parsed.error.flatten() });
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
 
   const note = {
     id: crypto.randomUUID(),
-    author: actor.name,
-    role: actor.role,
+    author: user.name,
+    role: user.role,
     text: parsed.data.text,
     at: new Date().toISOString(),
   };
@@ -673,8 +918,8 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
 
   logAudit(store, 'internal_note_added', inquiry.id, {
     noteId: note.id,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
 
   await writeStore(store);
@@ -683,14 +928,18 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
 
 // Archive or Restore Ticket
 app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role === 'auditor') {
-    return res.status(403).json({ error: 'Auditors have read-only access and cannot archive tickets.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'archiveTickets', res, 'Archive permission is required to archive or restore tickets.')) {
+    return;
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
 
   const shouldArchive = req.body?.archived !== false;
   const now = new Date().toISOString();
@@ -702,8 +951,8 @@ app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
   inquiry.updatedAt = now;
 
   logAudit(store, shouldArchive ? 'ticket_archived' : 'ticket_restored', inquiry.id, {
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
 
   await writeStore(store);
@@ -712,15 +961,19 @@ app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
 
 // Human Decisions (Approve / Reject)
 async function handleDecision(req, res, decision) {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to approve or reject drafts.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'approveDrafts', res, 'Approval permission is required to approve or reject drafts.')) {
+    return;
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
   if (!['pending_approval', 'draft_ready'].includes(inquiry.status)) {
     return res.status(409).json({ error: 'Only draft-ready or pending inquiries can be reviewed' });
   }
@@ -734,7 +987,7 @@ async function handleDecision(req, res, decision) {
   inquiry.updatedAt = new Date().toISOString();
   if (reason) inquiry.decisionReason = reason;
 
-  logAudit(store, `draft_${decision}`, inquiry.id, { reason, actor: actor.name, role: actor.role });
+  logAudit(store, `draft_${decision}`, inquiry.id, { reason, actor: user.name, role: user.role });
   await writeStore(store);
   res.json(inquiry);
 }
@@ -757,15 +1010,19 @@ async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = 
 
 // Send Approved Draft to Customer
 app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to dispatch responses to customers.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'dispatchEmails', res, 'Dispatch permission is required to send responses to customers.')) {
+    return;
   }
 
-  const store = await readStore();
   const inquiry = store.inquiries.find((item) => item.id === req.params.id);
 
   if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
   if (inquiry.status !== 'approved') {
     return res.status(400).json({ error: 'Only approved drafts can be delivered to customer' });
   }
@@ -776,8 +1033,8 @@ app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
     recipient: inquiry.email,
     provider: delivery.provider,
     messageId: delivery.messageId,
-    actor: actor.name,
-    role: actor.role,
+    actor: user.name,
+    role: user.role,
   });
 
   await writeStore(store);
@@ -786,10 +1043,9 @@ app.post('/api/inquiries/:id/send', wrap(async (req, res) => {
 
 // Bulk Batch Actions (Approve or Send multiple inquiries atomically)
 app.post('/api/inquiries/bulk', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required for bulk actions.' });
-  }
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
 
   const parsed = bulkSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -797,13 +1053,24 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
   }
 
   const { ids, action, assignee = '' } = parsed.data;
+  const bulkPermMap = {
+    approve: 'approveDrafts',
+    send: 'dispatchEmails',
+    assign: 'assignTickets',
+    archive: 'archiveTickets',
+    restore: 'archiveTickets',
+  };
+  if (denyIfMissingPerm(user, bulkPermMap[action], res, `Missing permission (${bulkPermMap[action]}) for bulk ${action}.`)) {
+    return;
+  }
+
   const targetIds = new Set(ids);
-  const store = await readStore();
   const now = new Date().toISOString();
   const updatedIds = [];
 
   for (const inquiry of store.inquiries) {
     if (!targetIds.has(inquiry.id)) continue;
+    if (!canAccessInquiry(user, inquiry)) continue;
 
     if (action === 'approve' && ['pending_approval', 'draft_ready'].includes(inquiry.status)) {
       inquiry.status = 'approved';
@@ -843,8 +1110,8 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       count: updatedIds.length,
       ids: updatedIds,
       ...(action === 'assign' ? { assignee: assignee || 'unassigned' } : {}),
-      actor: actor.name,
-      role: actor.role,
+      actor: user.name,
+      role: user.role,
     });
     await writeStore(store);
   }
@@ -871,24 +1138,30 @@ function isValidWebhookToken(provided, expected) {
 }
 
 app.get('/api/webhooks', wrap(async (req, res) => {
-  const actor = getActor(req);
-  const store = await readStore();
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (!hasPermission(user, 'manageWebhooks') && !hasPermission(user, 'viewAudit')) {
+    return res.status(403).json({ error: 'Webhook or audit view permission is required.' });
+  }
+  const canManage = hasPermission(user, 'manageWebhooks');
   res.json({
     endpoint: '/api/webhooks/incoming',
-    token: actor.role === 'supervisor' ? store.webhookSecret : maskToken(store.webhookSecret),
-    isMasked: actor.role !== 'supervisor',
+    token: canManage ? store.webhookSecret : maskToken(store.webhookSecret),
+    isMasked: !canManage,
     recentLogs: store.webhookLogs,
   });
 }));
 
 app.post('/api/webhooks/rotate', wrap(async (req, res) => {
-  const actor = getActor(req);
-  if (actor.role !== 'supervisor') {
-    return res.status(403).json({ error: 'Supervisor authority is required to rotate webhook tokens.' });
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required to rotate webhook tokens.')) {
+    return;
   }
-  const store = await readStore();
   store.webhookSecret = `fp_wh_${crypto.randomBytes(12).toString('hex')}`;
-  logAudit(store, 'webhook_token_rotated', 'webhook-config', { actor: actor.name, role: actor.role });
+  logAudit(store, 'webhook_token_rotated', 'webhook-config', { actor: user.name, role: user.role });
   await writeStore(store);
   res.json({ token: store.webhookSecret });
 }));

@@ -49,15 +49,117 @@ import {
   ArchiveRestore,
   Trash2,
   Crown,
+  LogOut,
+  LogIn,
+  Shield,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import './styles/app.css';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
+const TOKEN_STORAGE_KEY = 'flowpilot_auth_token';
 
 type ChannelType = 'web_form' | 'email' | 'whatsapp' | 'stripe_webhook';
-type OperatorRole = 'supervisor' | 'agent' | 'auditor';
+type UserRole = 'admin' | 'manager' | 'employee' | 'auditor';
 type DraftTone = 'professional' | 'empathetic' | 'concise';
+type PermissionKey =
+  | 'viewAllTickets'
+  | 'createInquiries'
+  | 'editDrafts'
+  | 'approveDrafts'
+  | 'dispatchEmails'
+  | 'assignTickets'
+  | 'archiveTickets'
+  | 'viewContacts'
+  | 'editContacts'
+  | 'viewAnalytics'
+  | 'viewAudit'
+  | 'manageRules'
+  | 'manageWebhooks'
+  | 'exportCsv'
+  | 'manageUsers';
+
+interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  title: string;
+  active: boolean;
+  permissions: Record<PermissionKey, boolean>;
+  createdAt?: string;
+  lastLoginAt?: string;
+}
+
+interface TeamMember {
+  id: string;
+  name: string;
+  title: string;
+  role: UserRole;
+}
+
+const PERMISSION_META: { key: PermissionKey; label: string; hint: string }[] = [
+  { key: 'viewAllTickets', label: 'View All Company Data', hint: 'See unassigned & other employees’ tickets' },
+  { key: 'createInquiries', label: 'Create Inquiries', hint: 'Submit & simulate new tickets' },
+  { key: 'editDrafts', label: 'Edit Drafts & Notes', hint: 'Rewrite drafts & add internal notes' },
+  { key: 'approveDrafts', label: 'Approve / Reject', hint: 'Sign off AI drafts for delivery' },
+  { key: 'dispatchEmails', label: 'Dispatch Emails', hint: 'Send approved responses to customers' },
+  { key: 'assignTickets', label: 'Assign Tickets', hint: 'Change ticket ownership' },
+  { key: 'archiveTickets', label: 'Archive / Restore', hint: 'Move tickets to/from Archive' },
+  { key: 'viewContacts', label: 'View CRM Directory', hint: 'Browse customer contact profiles' },
+  { key: 'editContacts', label: 'Edit CRM Profiles', hint: 'Update VIP tiers & company notes' },
+  { key: 'viewAnalytics', label: 'SLA Analytics', hint: 'View SLA breach & queue charts' },
+  { key: 'viewAudit', label: 'Audit Trail', hint: 'Read compliance activity logs' },
+  { key: 'manageRules', label: 'Business Rules & Alerts', hint: 'Modify SLA targets & Slack/Discord alerts' },
+  { key: 'manageWebhooks', label: 'Webhooks & Keys', hint: 'View/rotate webhook secret tokens' },
+  { key: 'exportCsv', label: 'Export CSV', hint: 'Download inquiry & audit CSV files' },
+  { key: 'manageUsers', label: 'Admin User Access', hint: 'Create accounts & toggle permissions' },
+];
+
+const DEMO_LOGINS: { role: UserRole; label: string; badge: string; email: string; password: string; scope: string }[] = [
+  {
+    role: 'admin',
+    label: 'System Admin',
+    badge: 'ADMIN',
+    email: 'admin@flowpilot.ai',
+    password: 'Admin@123',
+    scope: 'Full data + permissions control',
+  },
+  {
+    role: 'manager',
+    label: 'Operations Manager',
+    badge: 'MANAGER',
+    email: 'manager@flowpilot.ai',
+    password: 'Manager@123',
+    scope: 'All tickets, approvals & analytics',
+  },
+  {
+    role: 'employee',
+    label: 'Sarah Chen',
+    badge: 'EMPLOYEE',
+    email: 'sarah@flowpilot.ai',
+    password: 'Staff@123',
+    scope: 'Assigned tickets only (restricted)',
+  },
+  {
+    role: 'employee',
+    label: 'Marcus Vance',
+    badge: 'EMPLOYEE',
+    email: 'marcus@flowpilot.ai',
+    password: 'Staff@123',
+    scope: 'Assigned tickets only (restricted)',
+  },
+  {
+    role: 'auditor',
+    label: 'Compliance Auditor',
+    badge: 'AUDITOR',
+    email: 'auditor@flowpilot.ai',
+    password: 'Audit@123',
+    scope: 'Read-only all data & audit trail',
+  },
+];
 
 interface Classification {
   category: string;
@@ -97,9 +199,9 @@ interface Inquiry {
   createdAt: string;
 }
 
-const TEAM_OPERATORS = [
-  'Lead Supervisor',
-  'Tier-1 Agent',
+const FALLBACK_TEAM_OPERATORS = [
+  'System Admin',
+  'Operations Manager',
   'Sarah Chen (Billing)',
   'Marcus Vance (Tech Ops)',
   'Priya Patel (Support)',
@@ -306,7 +408,9 @@ function App() {
   const [scanningSla, setScanningSla] = useState(false);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
-  const [activeTab, setActiveTab] = useState<'inquiries' | 'approvals' | 'archived' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks'>('inquiries');
+  const [activeTab, setActiveTab] = useState<
+    'inquiries' | 'approvals' | 'archived' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks' | 'users'
+  >('inquiries');
   const [rules, setRules] = useState<RulesConfig>(DEFAULT_RULES);
   const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
   const [savingRules, setSavingRules] = useState(false);
@@ -338,8 +442,31 @@ function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedContactEmail, setSelectedContactEmail] = useState<string | null>(null);
 
-  // RBAC State
-  const [currentRole, setCurrentRole] = useState<OperatorRole>('supervisor');
+  // Auth & Granular Permissions State
+  const [authToken, setAuthToken] = useState<string>(() =>
+    typeof window !== 'undefined' ? localStorage.getItem(TOKEN_STORAGE_KEY) || '' : ''
+  );
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(() =>
+    Boolean(typeof window !== 'undefined' && localStorage.getItem(TOKEN_STORAGE_KEY))
+  );
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [managedUsers, setManagedUsers] = useState<AuthUser[]>([]);
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [savingUserId, setSavingUserId] = useState<string | null>(null);
+  const [newUserForm, setNewUserForm] = useState<{
+    name: string;
+    email: string;
+    password: string;
+    role: UserRole;
+    title: string;
+  }>({ name: '', email: '', password: '', role: 'employee', title: '' });
 
   // Email Dispatch & Reject Modal State
   const [sendModalInquiry, setSendModalInquiry] = useState<Inquiry | null>(null);
@@ -386,39 +513,113 @@ function App() {
   const [draftTone, setDraftTone] = useState<DraftTone>('professional');
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
 
-  // Fetch all data
-  async function fetchData(clearFeedback = false, roleOverride?: OperatorRole) {
+  const teamOperatorNames = useMemo(
+    () => (teamMembers.length > 0 ? teamMembers.map((m) => m.name) : FALLBACK_TEAM_OPERATORS),
+    [teamMembers]
+  );
+
+  function hasPerm(perm: PermissionKey, userOverride?: AuthUser | null): boolean {
+    const actor = userOverride !== undefined ? userOverride : currentUser;
+    if (!actor) return false;
+    if (actor.role === 'admin') return true;
+    return Boolean(actor.permissions?.[perm]);
+  }
+
+  function authHeaders(tokenOverride?: string, includeJson = false): Record<string, string> {
+    const token = tokenOverride ?? authToken;
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (includeJson) headers['Content-Type'] = 'application/json';
+    return headers;
+  }
+
+  function resetSessionState(notice?: string) {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+    setAuthToken('');
+    setCurrentUser(null);
+    setInquiries([]);
+    setContacts([]);
+    setAuditLogs([]);
+    setManagedUsers([]);
+    setTeamMembers([]);
+    setWebhookInfo({ endpoint: '/api/webhooks/incoming', token: '', isMasked: true, recentLogs: [] });
+    setSelectedIds([]);
+    setExpandedId(null);
+    setActiveTab('inquiries');
+    if (notice) setLoginError(notice);
+  }
+
+  // Fetch all data scoped to the logged-in account
+  async function fetchData(clearFeedback = false, tokenOverride?: string, userOverride?: AuthUser | null) {
+    const token = tokenOverride ?? authToken;
+    const activeUser = userOverride !== undefined ? userOverride : currentUser;
+    if (!token || !activeUser) return;
+
     setLoading(true);
-    const activeRole = roleOverride || currentRole;
     try {
-      const [resInquiries, resMetrics, resContacts, resAudit, resRules, resWebhooks, resHealth, resAlerts, resTemplates, resSla] = await Promise.all([
-        fetch(`${API}/api/inquiries`),
-        fetch(`${API}/api/dashboard`),
-        fetch(`${API}/api/contacts`),
-        fetch(`${API}/api/audit`),
-        fetch(`${API}/api/rules`),
-        fetch(`${API}/api/webhooks`, { headers: { 'X-Actor-Role': activeRole } }),
+      const headers = authHeaders(token);
+      const [
+        resInquiries,
+        resMetrics,
+        resContacts,
+        resAudit,
+        resRules,
+        resWebhooks,
+        resHealth,
+        resAlerts,
+        resTemplates,
+        resSla,
+        resTeam,
+        resUsers,
+      ] = await Promise.all([
+        fetch(`${API}/api/inquiries`, { headers }),
+        fetch(`${API}/api/dashboard`, { headers }),
+        hasPerm('viewContacts', activeUser) ? fetch(`${API}/api/contacts`, { headers }) : Promise.resolve(null),
+        hasPerm('viewAudit', activeUser) ? fetch(`${API}/api/audit`, { headers }) : Promise.resolve(null),
+        fetch(`${API}/api/rules`, { headers }),
+        hasPerm('manageWebhooks', activeUser) || hasPerm('viewAudit', activeUser)
+          ? fetch(`${API}/api/webhooks`, { headers })
+          : Promise.resolve(null),
         fetch(`${API}/api/health`),
-        fetch(`${API}/api/alerts`, { headers: { 'X-Actor-Role': activeRole } }),
-        fetch(`${API}/api/templates`),
-        fetch(`${API}/api/sla/breaches`),
+        fetch(`${API}/api/alerts`, { headers }),
+        fetch(`${API}/api/templates`, { headers }),
+        fetch(`${API}/api/sla/breaches`, { headers }),
+        fetch(`${API}/api/team`, { headers }),
+        hasPerm('manageUsers', activeUser) ? fetch(`${API}/api/users`, { headers }) : Promise.resolve(null),
       ]);
 
-      if (!resInquiries.ok || !resMetrics.ok) throw new Error('API unreachable. Is backend server running?');
+      if (resInquiries.status === 401 || resMetrics.status === 401) {
+        resetSessionState('Your session expired. Please log in again.');
+        return;
+      }
+
+      if (!resInquiries.ok || !resMetrics.ok) {
+        throw new Error('API unreachable. Is backend server running?');
+      }
 
       setInquiries(await resInquiries.json());
       setMetrics(await resMetrics.json());
-      if (resContacts.ok) setContacts(await resContacts.json());
-      if (resAudit.ok) setAuditLogs(await resAudit.json());
+      setContacts(resContacts && resContacts.ok ? await resContacts.json() : []);
+      setAuditLogs(resAudit && resAudit.ok ? await resAudit.json() : []);
+
       if (resRules.ok) {
         const fetchedRules: RulesConfig = await resRules.json();
         setRules(fetchedRules);
         setRulesDraft(fetchedRules);
       }
-      if (resWebhooks.ok) setWebhookInfo(await resWebhooks.json());
+      setWebhookInfo(
+        resWebhooks && resWebhooks.ok
+          ? await resWebhooks.json()
+          : { endpoint: '/api/webhooks/incoming', token: '', isMasked: true, recentLogs: [] }
+      );
       if (resAlerts.ok) setAlertsDraft(await resAlerts.json());
       if (resTemplates.ok) setTemplates(await resTemplates.json());
       if (resSla.ok) setSlaSnapshot(await resSla.json());
+      if (resTeam.ok) setTeamMembers(await resTeam.json());
+      setManagedUsers(resUsers && resUsers.ok ? await resUsers.json() : []);
+
       if (resHealth.ok) {
         const healthData = await resHealth.json();
         if (healthData?.storage?.engine) setStorageEngine(healthData.storage.engine);
@@ -433,14 +634,142 @@ function App() {
   }
 
   useEffect(() => {
-    void fetchData();
+    let cancelled = false;
+    async function restoreSession() {
+      if (!authToken) {
+        setAuthChecking(false);
+        return;
+      }
+      try {
+        const res = await fetch(`${API}/api/auth/me`, { headers: authHeaders(authToken) });
+        if (!res.ok) {
+          if (!cancelled) resetSessionState();
+          return;
+        }
+        const data = await res.json();
+        if (!cancelled && data.user) {
+          setCurrentUser(data.user);
+          await fetchData(false, authToken, data.user);
+        }
+      } catch {
+        if (!cancelled) resetSessionState('Could not reach backend server.');
+      } finally {
+        if (!cancelled) setAuthChecking(false);
+      }
+    }
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  async function performLogin(emailInput: string, passwordInput: string) {
+    setLoginLoading(true);
+    setLoginError(null);
+    try {
+      const res = await fetch(`${API}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Invalid email or password.');
+      }
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+      }
+      setAuthToken(data.token);
+      setCurrentUser(data.user);
+      setActiveTab('inquiries');
+      setSelectedContactEmail(null);
+      setFeedback({
+        text: `Signed in as ${data.user.name} (${String(data.user.role).toUpperCase()}).`,
+        type: 'success',
+      });
+      await fetchData(false, data.token, data.user);
+    } catch (err) {
+      setLoginError((err as Error).message);
+    } finally {
+      setLoginLoading(false);
+    }
+  }
+
+  async function handleLoginSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    await performLogin(loginEmail, loginPassword);
+  }
+
+  async function handleLogout() {
+    if (authToken) {
+      await fetch(`${API}/api/auth/logout`, {
+        method: 'POST',
+        headers: authHeaders(authToken),
+      }).catch(() => null);
+    }
+    resetSessionState();
+    setFeedback(null);
+  }
+
+  async function handleCreateUserAccount(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hasPerm('manageUsers')) return;
+    setCreatingUser(true);
+    try {
+      const res = await fetch(`${API}/api/users`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(newUserForm),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not create user account.');
+      setNewUserForm({ name: '', email: '', password: '', role: 'employee', title: '' });
+      setFeedback({ text: `Created account for ${data.name} (${data.role}).`, type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setCreatingUser(false);
+    }
+  }
+
+  async function handleUpdateUserAccess(
+    userId: string,
+    patch: {
+      role?: UserRole;
+      active?: boolean;
+      resetToRoleDefaults?: boolean;
+      permissions?: Partial<Record<PermissionKey, boolean>>;
+    }
+  ) {
+    if (!hasPerm('manageUsers')) return;
+    setSavingUserId(userId);
+    try {
+      const res = await fetch(`${API}/api/users/${userId}/permissions`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update user permissions.');
+      setManagedUsers((prev) => prev.map((u) => (u.id === userId ? data : u)));
+      if (currentUser && data.id === currentUser.id) {
+        setCurrentUser(data);
+      }
+      setFeedback({ text: `Updated access permissions for ${data.name}.`, type: 'success' });
+      await fetchData(false, undefined, currentUser && data.id === currentUser.id ? data : currentUser);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingUserId(null);
+    }
+  }
 
   // Submit inquiry
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot submit inquiries.', type: 'error' });
+    if (!hasPerm('createInquiries')) {
+      setFeedback({ text: 'Your account does not have permission to submit inquiries.', type: 'error' });
       return;
     }
 
@@ -450,10 +779,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify(form),
       });
 
@@ -474,8 +800,8 @@ function App() {
 
   // Simulate an inbound channel event with 1-click
   async function triggerSimulation(eventData: (typeof SIMULATED_EVENTS)[number]) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot trigger simulations.', type: 'error' });
+    if (!hasPerm('createInquiries')) {
+      setFeedback({ text: 'Your account does not have permission to trigger simulations.', type: 'error' });
       return;
     }
 
@@ -485,10 +811,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({
           name: eventData.name,
           email: eventData.email,
@@ -515,8 +838,8 @@ function App() {
 
   // Handle Approve or Reject
   async function handleDecision(id: string, action: 'approve' | 'reject', providedReason = '') {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Supervisor authority is required to approve or reject drafts.', type: 'error' });
+    if (!hasPerm('approveDrafts')) {
+      setFeedback({ text: 'Approval permission is required to approve or reject drafts.', type: 'error' });
       return;
     }
 
@@ -530,10 +853,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/approvals/${id}/${action}`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ reason }),
       });
 
@@ -557,8 +877,8 @@ function App() {
 
   // Confirm and Send Response to customer
   async function handleConfirmSend(id: string) {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Supervisor authority is required to dispatch customer responses.', type: 'error' });
+    if (!hasPerm('dispatchEmails')) {
+      setFeedback({ text: 'Dispatch permission is required to send customer responses.', type: 'error' });
       return;
     }
 
@@ -568,7 +888,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries/${id}/send`, {
         method: 'POST',
-        headers: { 'X-Actor-Role': currentRole },
+        headers: authHeaders(),
       });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -596,8 +916,8 @@ function App() {
 
   // Draft editing
   function startEditingDraft(item: Inquiry) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot edit response drafts.', type: 'error' });
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Draft editing permission is restricted for your account.', type: 'error' });
       return;
     }
     setEditingDraftId(item.id);
@@ -623,8 +943,8 @@ function App() {
   }
 
   async function handleRegenerateDraft(id: string) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot regenerate drafts.', type: 'error' });
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Draft editing permission is restricted for your account.', type: 'error' });
       return;
     }
 
@@ -632,10 +952,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries/${id}/regenerate`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ tone: draftTone }),
       });
       const data = await res.json();
@@ -657,10 +974,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries/${id}/draft`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ draft: draftEditText }),
       });
 
@@ -681,15 +995,15 @@ function App() {
 
   // On-Demand SLA Breach Sweep
   async function handleRunSlaScan() {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot trigger SLA sweeps.', type: 'error' });
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Your account cannot trigger SLA sweeps.', type: 'error' });
       return;
     }
     setScanningSla(true);
     try {
       const res = await fetch(`${API}/api/sla/scan`, {
         method: 'POST',
-        headers: { 'X-Actor-Role': currentRole },
+        headers: authHeaders(),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'SLA sweep failed.');
@@ -703,7 +1017,7 @@ function App() {
         text: `SLA scan complete: ${data.breachedCount} breached, ${data.atRiskCount} at risk.${alertMsg}`,
         type: data.breachedCount > 0 ? 'error' : 'success',
       });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -713,18 +1027,15 @@ function App() {
 
   // Outbound Alerts Helpers
   async function handleSaveAlerts() {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Only Supervisors can configure outbound team alerts.', type: 'error' });
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to configure outbound team alerts.', type: 'error' });
       return;
     }
     setSavingAlerts(true);
     try {
       const res = await fetch(`${API}/api/alerts`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({
           enabled: alertsDraft.enabled,
           provider: alertsDraft.provider,
@@ -738,7 +1049,7 @@ function App() {
       if (!res.ok) throw new Error(data.error || 'Could not save alert settings.');
       setAlertsDraft(data);
       setFeedback({ text: 'Outbound team alert settings saved.', type: 'success' });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -747,18 +1058,15 @@ function App() {
   }
 
   async function handleTestAlert() {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Only Supervisors can send test alerts.', type: 'error' });
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to send test alerts.', type: 'error' });
       return;
     }
     setTestingAlert(true);
     try {
       const res = await fetch(`${API}/api/alerts/test`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({
           provider: alertsDraft.provider,
           webhookUrl: alertsDraft.webhookUrl,
@@ -767,7 +1075,7 @@ function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Alert destination failed.');
       setFeedback({ text: `Test alert delivered cleanly (HTTP ${data.status}).`, type: 'success' });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -777,18 +1085,15 @@ function App() {
 
   // Rules & SLA Helpers
   async function handleSaveRules(reset = false) {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Only Supervisors can modify automation rules or SLA thresholds.', type: 'error' });
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to modify automation rules.', type: 'error' });
       return;
     }
     setSavingRules(true);
     try {
       const res = await fetch(`${API}/api/rules`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify(reset ? { reset: true } : rulesDraft),
       });
       const data = await res.json();
@@ -867,8 +1172,15 @@ function App() {
   }
 
   async function handleBulkAction(action: 'approve' | 'send' | 'assign' | 'archive' | 'restore', assignee?: string) {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Supervisor authority is required for bulk actions.', type: 'error' });
+    const bulkPermMap: Record<typeof action, PermissionKey> = {
+      approve: 'approveDrafts',
+      send: 'dispatchEmails',
+      assign: 'assignTickets',
+      archive: 'archiveTickets',
+      restore: 'archiveTickets',
+    };
+    if (!hasPerm(bulkPermMap[action])) {
+      setFeedback({ text: `Your account does not have permission for bulk ${action}.`, type: 'error' });
       return;
     }
     if (selectedIds.length === 0) return;
@@ -877,10 +1189,7 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries/bulk`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ ids: selectedIds, action, ...(assignee !== undefined ? { assignee } : {}) }),
       });
       const data = await res.json();
@@ -922,28 +1231,28 @@ function App() {
   }
 
   async function handleRotateWebhookToken() {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Only Supervisors can rotate webhook secrets.', type: 'error' });
+    if (!hasPerm('manageWebhooks')) {
+      setFeedback({ text: 'Webhook management permission is required to rotate webhook secrets.', type: 'error' });
       return;
     }
     try {
       const res = await fetch(`${API}/api/webhooks/rotate`, {
         method: 'POST',
-        headers: { 'X-Actor-Role': currentRole },
+        headers: authHeaders(),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not rotate token.');
       setWebhookInfo((prev) => ({ ...prev, token: data.token, isMasked: false }));
       setFeedback({ text: 'New webhook secret generated. Previous token is now invalid.', type: 'success' });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     }
   }
 
   async function handleSendTestWebhook() {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Switch to Supervisor to run live token-authenticated webhook tests.', type: 'error' });
+    if (!hasPerm('manageWebhooks')) {
+      setFeedback({ text: 'Webhook management permission is required to run live token tests.', type: 'error' });
       return;
     }
     setTestingWebhook(true);
@@ -969,7 +1278,7 @@ function App() {
         text: `Webhook delivered (201): Inquiry ${data.inquiryId.slice(0, 8)} triaged as ${data.category}.`,
         type: 'success',
       });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -978,7 +1287,7 @@ function App() {
   }
 
   function getWebhookSnippet() {
-    const tokenText = webhookInfo.isMasked ? 'YOUR_SUPERVISOR_TOKEN' : webhookInfo.token;
+    const tokenText = webhookInfo.isMasked ? 'YOUR_WEBHOOK_TOKEN' : webhookInfo.token;
     if (snippetMode === 'curl') {
       return `curl -X POST "${PUBLIC_API_URL}${webhookInfo.endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-webhook-token: ${tokenText}" \\\n  -d '{"name":"Ada Lovelace","email":"ada@analytical.io","subject":"Billing invoice question","message":"Please verify our March enterprise invoice total.","channel":"email"}'`;
     }
@@ -986,17 +1295,14 @@ function App() {
   }
 
   async function handleToggleArchive(id: string, archived: boolean) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot archive tickets.', type: 'error' });
+    if (!hasPerm('archiveTickets')) {
+      setFeedback({ text: 'Archive permission is restricted for your account.', type: 'error' });
       return;
     }
     try {
       const res = await fetch(`${API}/api/inquiries/${id}/archive`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ archived }),
       });
       if (!res.ok) {
@@ -1008,7 +1314,7 @@ function App() {
         type: 'success',
       });
       setSelectedIds((prev) => prev.filter((item) => item !== id));
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     }
@@ -1016,8 +1322,8 @@ function App() {
 
   // CRM Contact Profile Update
   function startEditingContact(c: Contact) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot edit CRM contacts.', type: 'error' });
+    if (!hasPerm('editContacts')) {
+      setFeedback({ text: 'CRM editing permission is restricted for your account.', type: 'error' });
       return;
     }
     setEditingContactId(c.id);
@@ -1029,15 +1335,12 @@ function App() {
   }
 
   async function handleSaveContact(id: string) {
-    if (currentRole === 'auditor') return;
+    if (!hasPerm('editContacts')) return;
     setSavingContact(true);
     try {
       const res = await fetch(`${API}/api/contacts/${id}`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify(contactDraft),
       });
       const data = await res.json();
@@ -1047,7 +1350,7 @@ function App() {
         text: `Updated ${data.name} (${(data.tier || 'standard').toUpperCase()} tier).`,
         type: 'success',
       });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -1058,18 +1361,15 @@ function App() {
   // Quick Response Templates CRUD
   async function handleCreateTemplate(e: React.FormEvent) {
     e.preventDefault();
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot create templates.', type: 'error' });
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Template creation permission is restricted for your account.', type: 'error' });
       return;
     }
     setSavingTemplate(true);
     try {
       const res = await fetch(`${API}/api/templates`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify(newTemplate),
       });
       const data = await res.json();
@@ -1077,7 +1377,7 @@ function App() {
       setTemplates(data);
       setNewTemplate({ name: '', category: 'general', text: '' });
       setFeedback({ text: 'Quick response template saved for the whole team.', type: 'success' });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -1086,20 +1386,20 @@ function App() {
   }
 
   async function handleDeleteTemplate(id: string) {
-    if (currentRole !== 'supervisor') {
-      setFeedback({ text: 'Only Supervisors can delete team templates.', type: 'error' });
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to delete templates.', type: 'error' });
       return;
     }
     try {
       const res = await fetch(`${API}/api/templates/${id}`, {
         method: 'DELETE',
-        headers: { 'X-Actor-Role': currentRole },
+        headers: authHeaders(),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not delete template.');
       setTemplates(data);
       setFeedback({ text: 'Response template removed.', type: 'success' });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     }
@@ -1107,17 +1407,14 @@ function App() {
 
   // Ticket Ownership & Internal Team Notes
   async function handleAssignTicket(id: string, assignee: string) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot assign tickets.', type: 'error' });
+    if (!hasPerm('assignTickets')) {
+      setFeedback({ text: 'Ticket assignment permission is restricted for your account.', type: 'error' });
       return;
     }
     try {
       const res = await fetch(`${API}/api/inquiries/${id}/assign`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ assignee }),
       });
       const data = await res.json();
@@ -1126,15 +1423,15 @@ function App() {
         text: assignee ? `Ticket assigned to ${assignee}.` : 'Ticket returned to unassigned pool.',
         type: 'success',
       });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     }
   }
 
   async function handleAddNote(id: string) {
-    if (currentRole === 'auditor') {
-      setFeedback({ text: 'Auditor role is read-only and cannot add internal notes.', type: 'error' });
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Internal note permission is restricted for your account.', type: 'error' });
       return;
     }
     const text = (noteTextById[id] || '').trim();
@@ -1144,17 +1441,14 @@ function App() {
     try {
       const res = await fetch(`${API}/api/inquiries/${id}/notes`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Actor-Role': currentRole,
-        },
+        headers: authHeaders(undefined, true),
         body: JSON.stringify({ text }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not save internal note.');
       setNoteTextById((prev) => ({ ...prev, [id]: '' }));
       setFeedback({ text: 'Internal team note added (private to operators).', type: 'success' });
-      await fetchData(false, currentRole);
+      await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
@@ -1164,8 +1458,8 @@ function App() {
 
   // Export to CSV
   function handleExportCSV() {
-    if (currentRole === 'agent') {
-      setFeedback({ text: 'Data export is restricted to Supervisors and Compliance Auditors.', type: 'error' });
+    if (!hasPerm('exportCsv')) {
+      setFeedback({ text: 'CSV export permission is restricted for your account.', type: 'error' });
       return;
     }
     if (displayedList.length === 0) return;
@@ -1230,8 +1524,8 @@ function App() {
   }, [auditLogs, auditGroupFilter, auditRoleFilter, auditSearch]);
 
   function handleExportAuditCSV() {
-    if (currentRole === 'agent') {
-      setFeedback({ text: 'Audit export is restricted to Supervisors and Compliance Auditors.', type: 'error' });
+    if (!hasPerm('exportCsv')) {
+      setFeedback({ text: 'Audit CSV export permission is restricted for your account.', type: 'error' });
       return;
     }
     if (filteredAuditLogs.length === 0) return;
@@ -1398,6 +1692,125 @@ function App() {
     }
   }
 
+  if (authChecking) {
+    return (
+      <div className="login-shell">
+        <div className="login-card">
+          <div className="login-brand">
+            <div className="brand-badge">
+              <Sparkles size={20} />
+            </div>
+            <div>
+              <h2>FlowPilot</h2>
+              <span>Verifying active session...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <div className="login-shell">
+        <div className="login-card">
+          <div className="login-brand">
+            <div className="brand-badge">
+              <Sparkles size={20} />
+            </div>
+            <div>
+              <h2>FlowPilot Operations</h2>
+              <span>Role-Based Access &amp; AI Triage Workspace</span>
+            </div>
+          </div>
+
+          <p className="login-subtitle">
+            Sign in with your assigned work position. Employees only see tickets assigned to them unless an Admin grants broader access.
+          </p>
+
+          {loginError && (
+            <div className="alert-banner error" style={{ marginBottom: 16 }}>
+              <AlertTriangle size={16} />
+              <span>{loginError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleLoginSubmit} className="login-form">
+            <div className="form-group">
+              <label htmlFor="login-email">Work Email</label>
+              <input
+                id="login-email"
+                type="email"
+                required
+                autoComplete="username"
+                placeholder="name@flowpilot.ai"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+              />
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="login-password">Password</label>
+              <div className="password-input-wrap">
+                <input
+                  id="login-password"
+                  type={showLoginPassword ? 'text' : 'password'}
+                  required
+                  autoComplete="current-password"
+                  placeholder="Enter your password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="password-toggle-btn"
+                  onClick={() => setShowLoginPassword((prev) => !prev)}
+                  aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showLoginPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </div>
+
+            <button type="submit" className="btn-primary login-submit-btn" disabled={loginLoading}>
+              <LogIn size={16} />
+              <span>{loginLoading ? 'Signing in...' : 'Sign In'}</span>
+            </button>
+          </form>
+
+          <div className="demo-accounts-section">
+            <div className="demo-accounts-head">
+              <span>Quick Position Sign-In</span>
+              <small>Click a role to test data isolation</small>
+            </div>
+            <div className="demo-accounts-grid">
+              {DEMO_LOGINS.map((acct) => (
+                <button
+                  key={acct.email}
+                  type="button"
+                  className="demo-account-btn"
+                  disabled={loginLoading}
+                  onClick={() => {
+                    setLoginEmail(acct.email);
+                    setLoginPassword(acct.password);
+                    void performLogin(acct.email, acct.password);
+                  }}
+                >
+                  <div className="demo-account-top">
+                    <strong>{acct.label}</strong>
+                    <span className={`role-pill role-${acct.role}`}>{acct.badge}</span>
+                  </div>
+                  <span className="demo-account-scope">{acct.scope}</span>
+                  <code className="demo-account-creds">{acct.email} · {acct.password}</code>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="app-container">
       {mobileMenuOpen && (
@@ -1470,69 +1883,94 @@ function App() {
             {(metrics.archived || 0) > 0 && <span className="badge">{metrics.archived}</span>}
           </button>
 
-          <button
-            className={`nav-item ${activeTab === 'contacts' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveTab('contacts');
-              setMobileMenuOpen(false);
-            }}
-          >
-            <Users size={18} />
-            <span>CRM Contacts</span>
-            <span className="badge">{contacts.length}</span>
-          </button>
+          {hasPerm('viewContacts') && (
+            <button
+              className={`nav-item ${activeTab === 'contacts' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('contacts');
+                setMobileMenuOpen(false);
+              }}
+            >
+              <Users size={18} />
+              <span>CRM Contacts</span>
+              <span className="badge">{contacts.length}</span>
+            </button>
+          )}
 
-          <button
-            className={`nav-item ${activeTab === 'analytics' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveTab('analytics');
-              setSelectedContactEmail(null);
-              setMobileMenuOpen(false);
-            }}
-          >
-            <BarChart3 size={18} />
-            <span>SLA Analytics</span>
-          </button>
+          {hasPerm('viewAnalytics') && (
+            <button
+              className={`nav-item ${activeTab === 'analytics' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('analytics');
+                setSelectedContactEmail(null);
+                setMobileMenuOpen(false);
+              }}
+            >
+              <BarChart3 size={18} />
+              <span>SLA Analytics</span>
+            </button>
+          )}
 
-          <button
-            className={`nav-item ${activeTab === 'rules' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveTab('rules');
-              setSelectedContactEmail(null);
-              setMobileMenuOpen(false);
-            }}
-          >
-            <SlidersHorizontal size={18} />
-            <span>Rules &amp; SLA</span>
-          </button>
+          {hasPerm('manageRules') && (
+            <button
+              className={`nav-item ${activeTab === 'rules' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('rules');
+                setSelectedContactEmail(null);
+                setMobileMenuOpen(false);
+              }}
+            >
+              <SlidersHorizontal size={18} />
+              <span>Rules &amp; SLA</span>
+            </button>
+          )}
 
-          <button
-            className={`nav-item ${activeTab === 'webhooks' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveTab('webhooks');
-              setSelectedContactEmail(null);
-              setMobileMenuOpen(false);
-            }}
-          >
-            <Terminal size={18} />
-            <span>Webhooks</span>
-            {webhookInfo.recentLogs.length > 0 && (
-              <span className="badge">{webhookInfo.recentLogs.length}</span>
-            )}
-          </button>
+          {(hasPerm('manageWebhooks') || hasPerm('viewAudit')) && (
+            <button
+              className={`nav-item ${activeTab === 'webhooks' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('webhooks');
+                setSelectedContactEmail(null);
+                setMobileMenuOpen(false);
+              }}
+            >
+              <Terminal size={18} />
+              <span>Webhooks</span>
+              {webhookInfo.recentLogs.length > 0 && (
+                <span className="badge">{webhookInfo.recentLogs.length}</span>
+              )}
+            </button>
+          )}
 
-          <button
-            className={`nav-item ${activeTab === 'audit' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveTab('audit');
-              setSelectedContactEmail(null);
-              setMobileMenuOpen(false);
-            }}
-          >
-            <ShieldCheck size={18} />
-            <span>Audit Trail</span>
-            <span className="badge">{auditLogs.length}</span>
-          </button>
+          {hasPerm('viewAudit') && (
+            <button
+              className={`nav-item ${activeTab === 'audit' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('audit');
+                setSelectedContactEmail(null);
+                setMobileMenuOpen(false);
+              }}
+            >
+              <ShieldCheck size={18} />
+              <span>Audit Trail</span>
+              <span className="badge">{auditLogs.length}</span>
+            </button>
+          )}
+
+          {hasPerm('manageUsers') && (
+            <button
+              className={`nav-item ${activeTab === 'users' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('users');
+                setSelectedContactEmail(null);
+                setMobileMenuOpen(false);
+              }}
+            >
+              <Shield size={18} />
+              <span>Team &amp; Permissions</span>
+              {managedUsers.length > 0 && <span className="badge">{managedUsers.length}</span>}
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-footer">
@@ -1557,45 +1995,39 @@ function App() {
             </div>
           </div>
           <div className="header-actions">
-            {/* RBAC Operator Role Switcher */}
-            <div className="role-switcher">
+            {/* Authenticated Session Pill + Logout */}
+            <div className="user-session-pill">
               <UserCheck size={14} className="role-icon" />
-              <label htmlFor="role-select">Active Role:</label>
-              <select
-                id="role-select"
-                value={currentRole}
-                onChange={(e) => {
-                  const newRole = e.target.value as OperatorRole;
-                  setCurrentRole(newRole);
-                  void fetchData(false, newRole);
-                  setFeedback({
-                    text: `Switched active role to: ${newRole.toUpperCase()} (Permissions updated live)`,
-                    type: 'success',
-                  });
-                }}
-              >
-                <option value="supervisor">🛡️ Supervisor (Full Authority)</option>
-                <option value="agent">🧑‍💻 Tier-1 Agent (Draft & Edit)</option>
-                <option value="auditor">🔍 Compliance Auditor (Read-Only)</option>
-              </select>
+              <div className="user-session-meta">
+                <strong>{currentUser.name}</strong>
+                <span>{currentUser.title || currentUser.role}</span>
+              </div>
+              <span className={`role-pill role-${currentUser.role}`}>{currentUser.role.toUpperCase()}</span>
             </div>
 
-            <button
-              className="btn-secondary"
-              onClick={handleExportCSV}
-              title="Export current list to CSV"
-              disabled={currentRole === 'agent'}
-            >
-              <Download size={15} />
-              <span>Export CSV</span>
-            </button>
+            {hasPerm('exportCsv') && (
+              <button
+                className="btn-secondary"
+                onClick={handleExportCSV}
+                title="Export current list to CSV"
+              >
+                <Download size={15} />
+                <span>Export CSV</span>
+              </button>
+            )}
             <button className="btn-secondary" onClick={() => void fetchData(true)} disabled={loading}>
               <RefreshCw size={15} className={loading ? 'spin' : ''} />
               <span>Refresh</span>
             </button>
-            <div className="system-pill">
-              <span className="dot"></span> System Live
-            </div>
+            <button
+              type="button"
+              className="btn-logout"
+              onClick={() => void handleLogout()}
+              title="Sign out of current account"
+            >
+              <LogOut size={15} />
+              <span>Logout</span>
+            </button>
           </div>
         </header>
 
@@ -1610,14 +2042,16 @@ function App() {
           </div>
         )}
 
-        {/* Role Permission Alert Notice */}
-        {currentRole !== 'supervisor' && (
+        {/* Position / Data Scope Notice */}
+        {(!hasPerm('viewAllTickets') || currentUser.role !== 'admin') && (
           <div className="role-notice">
             <Lock size={15} />
             <span>
-              {currentRole === 'agent'
-                ? 'Logged in as Tier-1 Agent: You can draft, edit, and categorize inquiries. Approval of high-risk items requires Supervisor sign-off.'
-                : 'Logged in as Compliance Auditor: Read-only observation mode. Modifying drafts, approvals, and dispatch actions are restricted.'}
+              {!hasPerm('viewAllTickets')
+                ? `Restricted Data Mode (${currentUser.name} · ${currentUser.role.toUpperCase()}): You can only view tickets assigned to you. Ask an Admin to grant extra permissions if needed.`
+                : currentUser.role === 'auditor'
+                ? 'Signed in as Compliance Auditor: Read-only access across tickets, CRM, and audit trail. Editing and dispatch are locked.'
+                : `Signed in as ${currentUser.name} (${currentUser.role.toUpperCase()}): Active permissions enforced live by Admin policy.`}
             </span>
           </div>
         )}
@@ -1796,7 +2230,7 @@ function App() {
                         </div>
                       ) : (
                         <div className="contact-card-actions">
-                          {currentRole !== 'auditor' && (
+                          {hasPerm('editContacts') && (
                             <button
                               type="button"
                               className="btn-edit-draft"
@@ -1919,7 +2353,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-primary rules-save-btn"
-                  disabled={scanningSla || currentRole === 'auditor'}
+                  disabled={scanningSla || !hasPerm('editDrafts')}
                   onClick={() => void handleRunSlaScan()}
                 >
                   <Timer size={14} />
@@ -1977,7 +2411,7 @@ function App() {
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={currentRole === 'agent' || filteredAuditLogs.length === 0}
+                disabled={!hasPerm('exportCsv') || filteredAuditLogs.length === 0}
                 onClick={handleExportAuditCSV}
               >
                 <Download size={14} />
@@ -2091,7 +2525,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={savingRules || currentRole !== 'supervisor'}
+                  disabled={savingRules || !hasPerm('manageRules')}
                   onClick={() => void handleSaveRules(true)}
                 >
                   <RotateCcw size={14} />
@@ -2100,7 +2534,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-primary rules-save-btn"
-                  disabled={savingRules || currentRole !== 'supervisor'}
+                  disabled={savingRules || !hasPerm('manageRules')}
                   onClick={() => void handleSaveRules(false)}
                 >
                   <Save size={14} />
@@ -2109,10 +2543,10 @@ function App() {
               </div>
             </div>
 
-            {currentRole !== 'supervisor' && (
+            {!hasPerm('manageRules') && (
               <div className="locked-approval-badge rules-locked-note">
                 <Lock size={13} />
-                <span>View-only mode: Switch to Supervisor in the top bar to adjust thresholds.</span>
+                <span>View-only mode: Rule management permission is required to adjust thresholds.</span>
               </div>
             )}
 
@@ -2125,7 +2559,7 @@ function App() {
                   </span>
                 </div>
                 <p className="rule-desc">
-                  Any AI draft scoring below this certainty rating goes straight to the Supervisor Approval Queue.
+                  Any AI draft scoring below this certainty rating goes straight to the Approval Queue.
                 </p>
 
                 <div className="slider-row">
@@ -2134,7 +2568,7 @@ function App() {
                     min={50}
                     max={99}
                     step={1}
-                    disabled={currentRole !== 'supervisor'}
+                    disabled={!hasPerm('manageRules')}
                     value={Math.round(rulesDraft.confidenceThreshold * 100)}
                     onChange={(e) =>
                       setRulesDraft({ ...rulesDraft, confidenceThreshold: Number(e.target.value) / 100 })
@@ -2150,7 +2584,7 @@ function App() {
                 <label className="rule-toggle">
                   <input
                     type="checkbox"
-                    disabled={currentRole !== 'supervisor'}
+                    disabled={!hasPerm('manageRules')}
                     checked={rulesDraft.autoApproveLowRisk}
                     onChange={(e) => setRulesDraft({ ...rulesDraft, autoApproveLowRisk: e.target.checked })}
                   />
@@ -2175,7 +2609,7 @@ function App() {
                       type="number"
                       min={1}
                       max={48}
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       value={rulesDraft.slaHighPriorityHours}
                       onChange={(e) =>
                         setRulesDraft({
@@ -2192,7 +2626,7 @@ function App() {
                       type="number"
                       min={2}
                       max={168}
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       value={rulesDraft.slaNormalPriorityHours}
                       onChange={(e) =>
                         setRulesDraft({
@@ -2222,7 +2656,7 @@ function App() {
                       <button
                         key={cat}
                         type="button"
-                        disabled={currentRole !== 'supervisor'}
+                        disabled={!hasPerm('manageRules')}
                         className={`chip ${active ? 'active' : ''}`}
                         onClick={() => toggleFlaggedCategory(cat)}
                       >
@@ -2240,7 +2674,7 @@ function App() {
                   <label className="rule-toggle">
                     <input
                       type="checkbox"
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       checked={rulesDraft.autoRouteByCategory}
                       onChange={(e) => setRulesDraft({ ...rulesDraft, autoRouteByCategory: e.target.checked })}
                     />
@@ -2257,7 +2691,7 @@ function App() {
                       <label htmlFor={`route-${cat}`}>{cat.toUpperCase()}</label>
                       <select
                         id={`route-${cat}`}
-                        disabled={currentRole !== 'supervisor' || !rulesDraft.autoRouteByCategory}
+                        disabled={!hasPerm('manageRules') || !rulesDraft.autoRouteByCategory}
                         value={rulesDraft.categoryRoutes?.[cat] || ''}
                         onChange={(e) =>
                           setRulesDraft({
@@ -2270,7 +2704,7 @@ function App() {
                         }
                       >
                         <option value="">Unassigned</option>
-                        {TEAM_OPERATORS.map((op) => (
+                        {teamOperatorNames.map((op) => (
                           <option key={op} value={op}>
                             {op}
                           </option>
@@ -2291,7 +2725,7 @@ function App() {
                     <button
                       type="button"
                       className="btn-secondary"
-                      disabled={testingAlert || currentRole !== 'supervisor' || !alertsDraft.webhookUrl.trim()}
+                      disabled={testingAlert || !hasPerm('manageRules') || !alertsDraft.webhookUrl.trim()}
                       onClick={() => void handleTestAlert()}
                     >
                       <Play size={13} />
@@ -2300,7 +2734,7 @@ function App() {
                     <button
                       type="button"
                       className="btn-primary rules-save-btn"
-                      disabled={savingAlerts || currentRole !== 'supervisor'}
+                      disabled={savingAlerts || !hasPerm('manageRules')}
                       onClick={() => void handleSaveAlerts()}
                     >
                       <Save size={13} />
@@ -2315,7 +2749,7 @@ function App() {
                 <label className="rule-toggle">
                   <input
                     type="checkbox"
-                    disabled={currentRole !== 'supervisor'}
+                    disabled={!hasPerm('manageRules')}
                     checked={alertsDraft.enabled}
                     onChange={(e) => setAlertsDraft({ ...alertsDraft, enabled: e.target.checked })}
                   />
@@ -2327,7 +2761,7 @@ function App() {
                     <label htmlFor="alert-provider">Target Platform</label>
                     <select
                       id="alert-provider"
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       value={alertsDraft.provider}
                       onChange={(e) =>
                         setAlertsDraft({ ...alertsDraft, provider: e.target.value as AlertsConfig['provider'] })
@@ -2343,7 +2777,7 @@ function App() {
                     <input
                       id="alert-url"
                       type="url"
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       placeholder="https://hooks.slack.com/services/..."
                       value={alertsDraft.webhookUrl}
                       onChange={(e) => setAlertsDraft({ ...alertsDraft, webhookUrl: e.target.value })}
@@ -2355,7 +2789,7 @@ function App() {
                   <label className="rule-toggle">
                     <input
                       type="checkbox"
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       checked={alertsDraft.notifyOnEscalation}
                       onChange={(e) => setAlertsDraft({ ...alertsDraft, notifyOnEscalation: e.target.checked })}
                     />
@@ -2364,7 +2798,7 @@ function App() {
                   <label className="rule-toggle">
                     <input
                       type="checkbox"
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       checked={alertsDraft.notifyOnHighPriority}
                       onChange={(e) => setAlertsDraft({ ...alertsDraft, notifyOnHighPriority: e.target.checked })}
                     />
@@ -2373,7 +2807,7 @@ function App() {
                   <label className="rule-toggle">
                     <input
                       type="checkbox"
-                      disabled={currentRole !== 'supervisor'}
+                      disabled={!hasPerm('manageRules')}
                       checked={alertsDraft.notifyOnDispatch}
                       onChange={(e) => setAlertsDraft({ ...alertsDraft, notifyOnDispatch: e.target.checked })}
                     />
@@ -2394,7 +2828,7 @@ function App() {
                   Create reusable snippets supporting <code>{'{{name}}'}</code>, <code>{'{{subject}}'}</code>, <code>{'{{category}}'}</code>, and <code>{'{{refId}}'}</code> placeholders.
                 </p>
 
-                {currentRole !== 'auditor' && (
+                {hasPerm('editDrafts') && (
                   <form onSubmit={handleCreateTemplate} className="template-create-form">
                     <div className="sla-inputs">
                       <div className="form-group">
@@ -2453,7 +2887,7 @@ function App() {
                         </div>
                         <p>{tmpl.text}</p>
                       </div>
-                      {currentRole === 'supervisor' && (
+                      {hasPerm('manageRules') && (
                         <button
                           type="button"
                           className="btn-edit-draft"
@@ -2482,7 +2916,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={currentRole !== 'supervisor'}
+                  disabled={!hasPerm('manageWebhooks')}
                   onClick={() => void handleRotateWebhookToken()}
                 >
                   <KeyRound size={14} />
@@ -2491,7 +2925,7 @@ function App() {
                 <button
                   type="button"
                   className="btn-primary rules-save-btn"
-                  disabled={testingWebhook || currentRole !== 'supervisor'}
+                  disabled={testingWebhook || !hasPerm('manageWebhooks')}
                   onClick={() => void handleSendTestWebhook()}
                 >
                   <Play size={14} />
@@ -2500,10 +2934,10 @@ function App() {
               </div>
             </div>
 
-            {currentRole !== 'supervisor' && (
+            {!hasPerm('manageWebhooks') && (
               <div className="locked-approval-badge rules-locked-note">
                 <Lock size={13} />
-                <span>Secret token masked: Switch to Supervisor to reveal token, rotate keys, or send live webhook tests.</span>
+                <span>Secret token masked: Webhook management permission is required to reveal or rotate keys.</span>
               </div>
             )}
 
@@ -2613,6 +3047,178 @@ function App() {
               )}
             </div>
           </section>
+        ) : activeTab === 'users' && hasPerm('manageUsers') ? (
+          /* VIEW 3.7: ADMIN TEAM ACCOUNTS & GRANULAR PERMISSIONS PANEL */
+          <section className="card full-width">
+            <div className="card-header space-between">
+              <div>
+                <h2>Team Accounts &amp; Data Access Permissions</h2>
+                <p>
+                  Employees are restricted to tickets assigned to them by default. Grant or revoke data access live per person.
+                </p>
+              </div>
+              <span className="rule-value-pill">{managedUsers.length} Accounts</span>
+            </div>
+
+            <form onSubmit={handleCreateUserAccount} className="create-user-panel">
+              <h3>Add Team Member Account</h3>
+              <div className="create-user-grid">
+                <div className="form-group">
+                  <label htmlFor="new-user-name">Full Name</label>
+                  <input
+                    id="new-user-name"
+                    required
+                    minLength={2}
+                    placeholder="e.g. Jordan Lee"
+                    value={newUserForm.name}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, name: e.target.value })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="new-user-email">Work Email</label>
+                  <input
+                    id="new-user-email"
+                    type="email"
+                    required
+                    placeholder="jordan@flowpilot.ai"
+                    value={newUserForm.email}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, email: e.target.value })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="new-user-password">Password</label>
+                  <input
+                    id="new-user-password"
+                    type="password"
+                    required
+                    minLength={6}
+                    placeholder="Min 6 characters"
+                    value={newUserForm.password}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="new-user-role">Position</label>
+                  <select
+                    id="new-user-role"
+                    value={newUserForm.role}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, role: e.target.value as UserRole })}
+                  >
+                    <option value="employee">Employee (Restricted by default)</option>
+                    <option value="manager">Manager (Operations Lead)</option>
+                    <option value="auditor">Auditor (Read-Only Compliance)</option>
+                    <option value="admin">Admin (Full Control)</option>
+                  </select>
+                </div>
+                <div className="form-group">
+                  <label htmlFor="new-user-title">Department / Title</label>
+                  <input
+                    id="new-user-title"
+                    placeholder="e.g. Support Specialist"
+                    value={newUserForm.title}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, title: e.target.value })}
+                  />
+                </div>
+              </div>
+              <button type="submit" className="btn-primary rules-save-btn" disabled={creatingUser}>
+                <UserPlus size={14} />
+                <span>{creatingUser ? 'Creating Account...' : 'Create Account'}</span>
+              </button>
+            </form>
+
+            <div className="users-permissions-grid">
+              {managedUsers.map((u) => {
+                const isSelf = currentUser?.id === u.id;
+                const isSavingThis = savingUserId === u.id;
+                return (
+                  <div key={u.id} className={`user-access-card ${!u.active ? 'inactive' : ''}`}>
+                    <div className="user-access-head">
+                      <div>
+                        <div className="user-access-title-row">
+                          <strong>{u.name}</strong>
+                          <span className={`role-pill role-${u.role}`}>{u.role.toUpperCase()}</span>
+                          {!u.active && <span className="status-chip rejected">Suspended</span>}
+                          {isSelf && <span className="tag category">You</span>}
+                        </div>
+                        <span className="user-access-sub">
+                          {u.email} · {u.title}
+                        </span>
+                      </div>
+
+                      <div className="user-access-controls">
+                        <select
+                          aria-label={`Position for ${u.name}`}
+                          disabled={isSelf || isSavingThis}
+                          value={u.role}
+                          onChange={(e) =>
+                            void handleUpdateUserAccess(u.id, {
+                              role: e.target.value as UserRole,
+                              resetToRoleDefaults: true,
+                            })
+                          }
+                        >
+                          <option value="admin">Admin</option>
+                          <option value="manager">Manager</option>
+                          <option value="employee">Employee</option>
+                          <option value="auditor">Auditor</option>
+                        </select>
+
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          disabled={isSelf || isSavingThis || u.role === 'admin'}
+                          onClick={() => void handleUpdateUserAccess(u.id, { resetToRoleDefaults: true })}
+                        >
+                          <RotateCcw size={12} />
+                          <span>Reset Defaults</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          disabled={isSelf || isSavingThis}
+                          onClick={() => void handleUpdateUserAccess(u.id, { active: !u.active })}
+                        >
+                          <span>{u.active ? 'Suspend' : 'Reactivate'}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="perm-toggle-grid">
+                      {PERMISSION_META.map((perm) => {
+                        const checked = u.role === 'admin' ? true : Boolean(u.permissions?.[perm.key]);
+                        const lockedAdmin = u.role === 'admin';
+                        return (
+                          <label
+                            key={perm.key}
+                            className={`perm-toggle-item ${checked ? 'granted' : 'denied'} ${
+                              perm.key === 'viewAllTickets' ? 'highlight-scope' : ''
+                            }`}
+                            title={perm.hint}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={lockedAdmin || isSavingThis}
+                              onChange={(e) =>
+                                void handleUpdateUserAccess(u.id, {
+                                  permissions: { [perm.key]: e.target.checked },
+                                })
+                              }
+                            />
+                            <div>
+                              <span className="perm-label">{perm.label}</span>
+                              <small>{perm.hint}</small>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
         ) : (
           /* VIEW 4: INQUIRIES & APPROVALS (DUAL COLUMN WITH RBAC CONTROLS) */
           <div className="content-columns">
@@ -2637,7 +3243,7 @@ function App() {
                       key={sim.channel}
                       type="button"
                       className={`sim-btn ${sim.channel}`}
-                      disabled={submitting || currentRole === 'auditor'}
+                      disabled={submitting || !hasPerm('createInquiries')}
                       onClick={() => void triggerSimulation(sim)}
                       title={`Simulate instant intake via ${sim.badge}`}
                     >
@@ -2657,7 +3263,7 @@ function App() {
                       required
                       minLength={2}
                       maxLength={120}
-                      disabled={currentRole === 'auditor'}
+                      disabled={!hasPerm('createInquiries')}
                       placeholder="Alex Morgan"
                       value={form.name}
                       onChange={(e) => setForm({ ...form, name: e.target.value })}
@@ -2669,7 +3275,7 @@ function App() {
                       id="email"
                       type="email"
                       required
-                      disabled={currentRole === 'auditor'}
+                      disabled={!hasPerm('createInquiries')}
                       placeholder="alex@example.com"
                       value={form.email}
                       onChange={(e) => setForm({ ...form, email: e.target.value })}
@@ -2684,7 +3290,7 @@ function App() {
                     required
                     minLength={3}
                     maxLength={200}
-                    disabled={currentRole === 'auditor'}
+                    disabled={!hasPerm('createInquiries')}
                     placeholder="e.g. Urgent refund requested / Enterprise Pricing"
                     value={form.subject}
                     onChange={(e) => setForm({ ...form, subject: e.target.value })}
@@ -2698,18 +3304,18 @@ function App() {
                     required
                     minLength={10}
                     rows={4}
-                    disabled={currentRole === 'auditor'}
+                    disabled={!hasPerm('createInquiries')}
                     placeholder="Provide message details. (Tip: terms like 'urgent', 'refund', or 'lawsuit' escalate to human approval)."
                     value={form.message}
                     onChange={(e) => setForm({ ...form, message: e.target.value })}
                   />
                 </div>
 
-                <button type="submit" className="btn-primary" disabled={submitting || currentRole === 'auditor'}>
+                <button type="submit" className="btn-primary" disabled={submitting || !hasPerm('createInquiries')}>
                   <Send size={16} />
                   <span>
-                    {currentRole === 'auditor'
-                      ? 'Intake Disabled (Auditor Mode)'
+                    {!hasPerm('createInquiries')
+                      ? 'Intake Disabled (No Permission)'
                       : submitting
                       ? 'Analyzing with AI...'
                       : 'Process Inquiry'}
@@ -2789,7 +3395,7 @@ function App() {
 
                     <div className="chip-group">
                       <span className="chip-label">Owner:</span>
-                      {['all', 'unassigned', ...TEAM_OPERATORS].map((owner) => (
+                      {['all', 'unassigned', ...teamOperatorNames].map((owner) => (
                         <button
                           key={owner}
                           className={`chip ${selectedOwner === owner ? 'active' : ''}`}
@@ -2816,61 +3422,69 @@ function App() {
                     {selectedIds.length > 0 && (
                       <div className="bulk-actions">
                         <span className="bulk-count">{selectedIds.length} selected</span>
-                        {currentRole === 'supervisor' ? (
+                        {hasPerm('approveDrafts') || hasPerm('dispatchEmails') || hasPerm('assignTickets') || hasPerm('archiveTickets') ? (
                           <>
-                            <button
-                              type="button"
-                              className="btn-bulk approve"
-                              disabled={bulkLoading}
-                              onClick={() => void handleBulkAction('approve')}
-                            >
-                              <Check size={13} />
-                              <span>Approve Selected</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-bulk send"
-                              disabled={bulkLoading}
-                              onClick={() => void handleBulkAction('send')}
-                            >
-                              <Mail size={13} />
-                              <span>Dispatch Selected</span>
-                            </button>
-                            <select
-                              className="bulk-assign-select"
-                              aria-label="Bulk assign selected tickets"
-                              disabled={bulkLoading}
-                              value=""
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (val === '__clear__') {
-                                  void handleBulkAction('assign', '');
-                                } else if (val) {
-                                  void handleBulkAction('assign', val);
+                            {hasPerm('approveDrafts') && (
+                              <button
+                                type="button"
+                                className="btn-bulk approve"
+                                disabled={bulkLoading}
+                                onClick={() => void handleBulkAction('approve')}
+                              >
+                                <Check size={13} />
+                                <span>Approve Selected</span>
+                              </button>
+                            )}
+                            {hasPerm('dispatchEmails') && (
+                              <button
+                                type="button"
+                                className="btn-bulk send"
+                                disabled={bulkLoading}
+                                onClick={() => void handleBulkAction('send')}
+                              >
+                                <Mail size={13} />
+                                <span>Dispatch Selected</span>
+                              </button>
+                            )}
+                            {hasPerm('assignTickets') && (
+                              <select
+                                className="bulk-assign-select"
+                                aria-label="Bulk assign selected tickets"
+                                disabled={bulkLoading}
+                                value=""
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val === '__clear__') {
+                                    void handleBulkAction('assign', '');
+                                  } else if (val) {
+                                    void handleBulkAction('assign', val);
+                                  }
+                                }}
+                              >
+                                <option value="">Assign Owner...</option>
+                                <option value="__clear__">Unassigned</option>
+                                {teamOperatorNames.map((op) => (
+                                  <option key={op} value={op}>
+                                    {op}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            {hasPerm('archiveTickets') && (
+                              <button
+                                type="button"
+                                className="chip"
+                                disabled={bulkLoading}
+                                onClick={() =>
+                                  void handleBulkAction(activeTab === 'archived' ? 'restore' : 'archive')
                                 }
-                              }}
-                            >
-                              <option value="">Assign Owner...</option>
-                              <option value="__clear__">Unassigned</option>
-                              {TEAM_OPERATORS.map((op) => (
-                                <option key={op} value={op}>
-                                  {op}
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              className="chip"
-                              disabled={bulkLoading}
-                              onClick={() =>
-                                void handleBulkAction(activeTab === 'archived' ? 'restore' : 'archive')
-                              }
-                            >
-                              {activeTab === 'archived' ? 'Restore Selected' : 'Archive Selected'}
-                            </button>
+                              >
+                                {activeTab === 'archived' ? 'Restore Selected' : 'Archive Selected'}
+                              </button>
+                            )}
                           </>
                         ) : (
-                          <span className="bulk-locked">Supervisor role needed for batch actions</span>
+                          <span className="bulk-locked">Admin or Manager permission required for batch actions</span>
                         )}
                         <button
                           type="button"
@@ -2994,7 +3608,7 @@ function App() {
                                   {item.status !== 'approved' &&
                                     item.status !== 'sent' &&
                                     !isEditingThisDraft &&
-                                    currentRole !== 'auditor' && (
+                                    hasPerm('editDrafts') && (
                                       <div className="draft-controls">
                                         <select
                                           className="tone-select"
@@ -3100,18 +3714,18 @@ function App() {
                                     <label htmlFor={`assign-${item.id}`}>Owner:</label>
                                     <select
                                       id={`assign-${item.id}`}
-                                      disabled={currentRole === 'auditor'}
+                                      disabled={!hasPerm('assignTickets')}
                                       value={item.assignee || ''}
                                       onChange={(e) => void handleAssignTicket(item.id, e.target.value)}
                                     >
                                       <option value="">Unassigned</option>
-                                      {TEAM_OPERATORS.map((op) => (
+                                      {teamOperatorNames.map((op) => (
                                         <option key={op} value={op}>
                                           {op}
                                         </option>
                                       ))}
                                     </select>
-                                    {currentRole !== 'auditor' && (
+                                    {hasPerm('archiveTickets') && (
                                       <button
                                         type="button"
                                         className="btn-edit-draft"
@@ -3141,7 +3755,7 @@ function App() {
                                   </div>
                                 )}
 
-                                {currentRole !== 'auditor' && (
+                                {hasPerm('editDrafts') && (
                                   <div className="note-composer">
                                     <input
                                       type="text"
@@ -3175,7 +3789,7 @@ function App() {
                         {/* Approval Queue Controls with RBAC protection */}
                         {(item.status === 'pending_approval' || item.status === 'draft_ready') && (
                           <div className="decision-actions">
-                            {currentRole === 'supervisor' ? (
+                            {hasPerm('approveDrafts') ? (
                               <>
                                 <button
                                   type="button"
@@ -3200,16 +3814,16 @@ function App() {
                             ) : (
                               <div className="locked-approval-badge">
                                 <Lock size={13} />
-                                <span>Supervisor Approval Required</span>
+                                <span>Manager / Admin Approval Required</span>
                               </div>
                             )}
                           </div>
                         )}
 
-                        {/* Outbound Delivery Action Trigger (Supervisor Only) */}
+                        {/* Outbound Delivery Action Trigger */}
                         {item.status === 'approved' && (
                           <div className="decision-actions">
-                            {currentRole === 'supervisor' ? (
+                            {hasPerm('dispatchEmails') ? (
                               <button
                                 type="button"
                                 className="btn-send-customer"
@@ -3221,7 +3835,7 @@ function App() {
                             ) : (
                               <div className="locked-approval-badge">
                                 <Lock size={13} />
-                                <span>Supervisor Dispatch Required</span>
+                                <span>Dispatch Permission Required</span>
                               </div>
                             )}
                           </div>

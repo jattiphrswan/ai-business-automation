@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import pg from 'pg';
+import { createDefaultUsers } from './auth.js';
 
 const backendRoot = path.resolve(import.meta.dirname, '../..');
 const jsonSeedPath = path.resolve(backendRoot, process.env.DATA_FILE || './src/data/store.json');
@@ -148,10 +149,12 @@ function loadSeedData() {
     rules: mergeRules(raw.rules),
     webhookSecret: process.env.WEBHOOK_SECRET || raw.webhookSecret || DEFAULT_WEBHOOK_SECRET,
     webhookLogs: raw.webhookLogs || [],
+    users: raw.users || createDefaultUsers(),
+    sessions: raw.sessions || [],
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, usersJson, sessionsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -209,6 +212,8 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     webhookSecret: secretJson ? JSON.parse(secretJson) : DEFAULT_WEBHOOK_SECRET,
     alerts: { ...DEFAULT_ALERTS, ...(alertsJson ? JSON.parse(alertsJson) : {}) },
     templates: templatesJson ? JSON.parse(templatesJson) : [...DEFAULT_TEMPLATES],
+    users: usersJson ? JSON.parse(usersJson) : createDefaultUsers(),
+    sessions: sessionsJson ? JSON.parse(sessionsJson) : [],
   };
 }
 
@@ -286,6 +291,8 @@ async function createSqliteAdapter() {
       upsert.run('webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET));
       upsert.run('alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) }));
       upsert.run('templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES));
+      upsert.run('users', JSON.stringify(store.users || createDefaultUsers()));
+      upsert.run('sessions', JSON.stringify((store.sessions || []).slice(0, 100)));
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -311,6 +318,8 @@ async function createSqliteAdapter() {
       const secretRow = db.prepare("SELECT value_json FROM settings WHERE key = 'webhookSecret'").get();
       const alertsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'alerts'").get();
       const templatesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'templates'").get();
+      const usersRow = db.prepare("SELECT value_json FROM settings WHERE key = 'users'").get();
+      const sessionsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
       return mapRowsToStore({
         contacts,
         inquiries,
@@ -320,6 +329,8 @@ async function createSqliteAdapter() {
         secretJson: secretRow?.value_json,
         alertsJson: alertsRow?.value_json,
         templatesJson: templatesRow?.value_json,
+        usersJson: usersRow?.value_json,
+        sessionsJson: sessionsRow?.value_json,
       });
     },
     write: async (store) => write(store),
@@ -421,6 +432,14 @@ async function createPostgresAdapter(connectionString) {
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES)]
       );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['users', JSON.stringify(store.users || createDefaultUsers())]
+      );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['sessions', JSON.stringify((store.sessions || []).slice(0, 100))]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -458,6 +477,8 @@ async function createPostgresAdapter(connectionString) {
         secretJson: settingsMap.webhookSecret,
         alertsJson: settingsMap.alerts,
         templatesJson: settingsMap.templates,
+        usersJson: settingsMap.users,
+        sessionsJson: settingsMap.sessions,
       });
     },
     write,
