@@ -10,6 +10,7 @@ import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorag
 import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus, verifyMailerConnection, sendTestEmail } from './services/mailer.js';
 import { sendAlertNotification } from './services/alerts.js';
+import { evaluatePlaybooks } from './services/playbooks.js';
 import {
   ROLE_DEFAULT_PERMISSIONS,
   hashPassword,
@@ -136,6 +137,21 @@ const knowledgeSchema = z.object({
   category: z.enum(['billing', 'sales', 'support', 'account', 'general']).default('general'),
   keywords: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
   content: z.string().trim().min(10, 'Policy content must be at least 10 characters').max(2000),
+});
+
+const playbookSchema = z.object({
+  name: z.string().trim().min(2, 'Playbook name is required').max(120),
+  enabled: z.boolean().default(true),
+  matchField: z.enum(['text', 'category', 'channel', 'email_domain']),
+  matchOperator: z.enum(['contains', 'equals']).default('contains'),
+  matchValue: z.string().trim().min(1, 'Trigger match value is required').max(120),
+  actions: z.object({
+    setPriority: z.enum(['', 'high', 'normal']).default(''),
+    forceApproval: z.boolean().default(false),
+    assignTo: z.string().trim().max(80).default(''),
+    upgradeContactTier: z.enum(['', 'enterprise', 'vip']).default(''),
+    addNote: z.string().trim().max(400).default(''),
+  }),
 });
 
 const bulkSchema = z.object({
@@ -724,6 +740,82 @@ app.delete('/api/knowledge/:id', wrap(async (req, res) => {
   res.json(store.knowledge);
 }));
 
+// Conditional Automation Playbooks Engine (If -> Then)
+app.get('/api/playbooks', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(auth.store.playbooks || []);
+}));
+
+app.post('/api/playbooks', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Creating automation playbooks requires rules permission.')) {
+    return;
+  }
+
+  const parsed = playbookSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid playbook configuration', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const created = {
+    id: `pb-${crypto.randomUUID().slice(0, 8)}`,
+    ...parsed.data,
+    hitCount: 0,
+    lastTriggeredAt: null,
+  };
+  store.playbooks = [created, ...(store.playbooks || [])];
+  logAudit(store, 'playbook_created', created.id, { name: created.name, actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.status(201).json(store.playbooks);
+}));
+
+app.patch('/api/playbooks/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Updating automation playbooks requires rules permission.')) {
+    return;
+  }
+
+  const { store, user } = auth;
+  const pb = (store.playbooks || []).find((p) => p.id === req.params.id);
+  if (!pb) return res.status(404).json({ error: 'Playbook not found' });
+
+  if (typeof req.body?.enabled === 'boolean') {
+    pb.enabled = req.body.enabled;
+  }
+  logAudit(store, 'playbook_updated', pb.id, {
+    name: pb.name,
+    enabled: pb.enabled,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.playbooks);
+}));
+
+app.delete('/api/playbooks/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Deleting automation playbooks requires rules permission.')) {
+    return;
+  }
+
+  const { store, user } = auth;
+  const exists = (store.playbooks || []).some((p) => p.id === req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Playbook not found' });
+
+  store.playbooks = (store.playbooks || []).filter((p) => p.id !== req.params.id);
+  logAudit(store, 'playbook_deleted', req.params.id, { actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.playbooks);
+}));
+
 // Quick Response Templates Manager
 app.post('/api/templates', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -1113,11 +1205,27 @@ async function ingestInquiry(store, data, source = 'ui') {
 
   const aiResult = await analyzeAndDraft(data.name, data.subject, data.message, store.knowledge || []);
   const rules = store.rules || DEFAULT_RULES;
+  const pbResult = evaluatePlaybooks({
+    inquiryData: data,
+    category: aiResult.category,
+    playbooks: store.playbooks || [],
+  });
+
+  if (pbResult.upgradeContactTier) {
+    const tierRank = { standard: 1, enterprise: 2, vip: 3 };
+    if ((tierRank[pbResult.upgradeContactTier] || 0) > (tierRank[contact.tier || 'standard'] || 1)) {
+      contact.tier = pbResult.upgradeContactTier;
+      contact.updatedAt = now;
+    }
+  }
+
   const isVip = contact.tier === 'vip';
   const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
   const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
-  const effectivePriority = isVip ? 'high' : aiResult.priority;
-  const requiresApproval = Boolean(aiResult.requiresApproval || flaggedByCategory || belowConfidence || isVip);
+  const effectivePriority = pbResult.setPriority || (isVip ? 'high' : aiResult.priority);
+  const requiresApproval = Boolean(
+    aiResult.requiresApproval || flaggedByCategory || belowConfidence || isVip || pbResult.forceApproval
+  );
 
   let status = 'draft_ready';
   if (requiresApproval) {
@@ -1128,7 +1236,24 @@ async function ingestInquiry(store, data, source = 'ui') {
 
   const slaTargetHours = effectivePriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
   const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
-  const autoAssignee = rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '';
+  const autoAssignee = pbResult.assignTo || (rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '');
+  const autoNotes = pbResult.autoNotes.map((n) => ({
+    id: crypto.randomUUID(),
+    author: `Playbook: ${n.playbookName}`,
+    role: 'automation',
+    text: n.text,
+    at: now,
+  }));
+
+  if (pbResult.matchedPlaybooks.length > 0 && Array.isArray(store.playbooks)) {
+    const hitIds = new Set(pbResult.matchedPlaybooks.map((m) => m.id));
+    for (const pb of store.playbooks) {
+      if (hitIds.has(pb.id)) {
+        pb.hitCount = (pb.hitCount || 0) + 1;
+        pb.lastTriggeredAt = now;
+      }
+    }
+  }
 
   const inquiry = {
     id: crypto.randomUUID(),
@@ -1142,11 +1267,12 @@ async function ingestInquiry(store, data, source = 'ui') {
       confidence: aiResult.confidence,
       method: aiResult.method,
       ...(aiResult.matchedArticles?.length ? { matchedArticles: aiResult.matchedArticles } : {}),
+      ...(pbResult.matchedPlaybooks.length > 0 ? { matchedPlaybooks: pbResult.matchedPlaybooks } : {}),
     },
     draft: aiResult.draft,
     status,
     ...(autoAssignee ? { assignee: autoAssignee } : {}),
-    notes: [],
+    notes: autoNotes,
     thread: [
       {
         id: crypto.randomUUID(),
@@ -1173,6 +1299,9 @@ async function ingestInquiry(store, data, source = 'ui') {
     status: inquiry.status,
     ...(autoAssignee ? { autoAssignee } : {}),
     ...(isVip ? { vipContact: true } : {}),
+    ...(pbResult.matchedPlaybooks.length > 0
+      ? { playbooks: pbResult.matchedPlaybooks.map((p) => p.name) }
+      : {}),
     source,
   });
 

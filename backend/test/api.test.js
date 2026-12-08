@@ -841,4 +841,64 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(mgrDel.status, 200);
     assert.equal(mgrDel.data.some((k) => k.id === addedArticle.id), false);
   });
+
+  it('evaluates conditional automation playbooks on intake, upgrades CRM tier, and tracks hit counts', async () => {
+    const initial = await api('/api/playbooks', 'GET', auth(managerToken));
+    assert.equal(initial.status, 200);
+    assert.ok(initial.data.length >= 2);
+
+    const empCreate = await api('/api/playbooks', 'POST', auth(sarahToken), {
+      name: 'Blocked Playbook',
+      matchField: 'text',
+      matchOperator: 'contains',
+      matchValue: 'test',
+      actions: {},
+    });
+    assert.equal(empCreate.status, 403);
+
+    const created = await api('/api/playbooks', 'POST', auth(managerToken), {
+      name: 'VIP Partner Routing',
+      enabled: true,
+      matchField: 'email_domain',
+      matchOperator: 'equals',
+      matchValue: 'partner.co',
+      actions: {
+        setPriority: 'high',
+        forceApproval: true,
+        assignTo: 'Marcus Vance (Tech Ops)',
+        upgradeContactTier: 'vip',
+        addNote: 'Auto-prioritized strategic partner',
+      },
+    });
+    assert.equal(created.status, 201);
+    const pb = created.data.find((p) => p.name === 'VIP Partner Routing');
+    assert.ok(pb);
+
+    const partnerTicket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Alex Partner',
+      email: 'alex@partner.co',
+      subject: 'Monthly check-in',
+      message: 'Quick general status check on our deployment schedule.',
+    });
+    assert.equal(partnerTicket.status, 201);
+    assert.equal(partnerTicket.data.classification.priority, 'high');
+    assert.equal(partnerTicket.data.status, 'pending_approval');
+    assert.equal(partnerTicket.data.assignee, 'Marcus Vance (Tech Ops)');
+    assert.equal(partnerTicket.data.notes[0].role, 'automation');
+    assert.equal(partnerTicket.data.classification.matchedPlaybooks[0].id, pb.id);
+
+    const contacts = await api('/api/contacts', 'GET', auth(managerToken));
+    const partnerContact = contacts.data.find((c) => c.email === 'alex@partner.co');
+    assert.equal(partnerContact.tier, 'vip');
+
+    const toggled = await api(`/api/playbooks/${pb.id}`, 'PATCH', auth(managerToken), { enabled: false });
+    assert.equal(toggled.status, 200);
+    const updatedPb = toggled.data.find((p) => p.id === pb.id);
+    assert.equal(updatedPb.enabled, false);
+    assert.equal(updatedPb.hitCount, 1);
+
+    const deleted = await api(`/api/playbooks/${pb.id}`, 'DELETE', auth(managerToken));
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.data.some((p) => p.id === pb.id), false);
+  });
 });

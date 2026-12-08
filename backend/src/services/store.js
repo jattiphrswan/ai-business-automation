@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import pg from 'pg';
 import { createDefaultUsers } from './auth.js';
+import { DEFAULT_PLAYBOOKS } from './playbooks.js';
 
 const backendRoot = path.resolve(import.meta.dirname, '../..');
 const jsonSeedPath = path.resolve(backendRoot, process.env.DATA_FILE || './src/data/store.json');
@@ -188,12 +189,13 @@ function loadSeedData() {
     webhookSecret: process.env.WEBHOOK_SECRET || raw.webhookSecret || DEFAULT_WEBHOOK_SECRET,
     webhookLogs: raw.webhookLogs || [],
     knowledge: raw.knowledge || [...DEFAULT_KNOWLEDGE],
+    playbooks: raw.playbooks || DEFAULT_PLAYBOOKS.map((p) => ({ ...p, actions: { ...p.actions } })),
     users: raw.users || createDefaultUsers(),
     sessions: raw.sessions || [],
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, usersJson, sessionsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, usersJson, sessionsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -253,6 +255,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     alerts: { ...DEFAULT_ALERTS, ...(alertsJson ? JSON.parse(alertsJson) : {}) },
     templates: templatesJson ? JSON.parse(templatesJson) : [...DEFAULT_TEMPLATES],
     knowledge: knowledgeJson ? JSON.parse(knowledgeJson) : [...DEFAULT_KNOWLEDGE],
+    playbooks: playbooksJson ? JSON.parse(playbooksJson) : DEFAULT_PLAYBOOKS.map((p) => ({ ...p, actions: { ...p.actions } })),
     users: usersJson ? JSON.parse(usersJson) : createDefaultUsers(),
     sessions: sessionsJson ? JSON.parse(sessionsJson) : [],
   };
@@ -334,6 +337,7 @@ async function createSqliteAdapter() {
       upsert.run('alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) }));
       upsert.run('templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES));
       upsert.run('knowledge', JSON.stringify(store.knowledge || DEFAULT_KNOWLEDGE));
+      upsert.run('playbooks', JSON.stringify(store.playbooks || DEFAULT_PLAYBOOKS));
       upsert.run('users', JSON.stringify(store.users || createDefaultUsers()));
       upsert.run('sessions', JSON.stringify((store.sessions || []).slice(0, 100)));
       db.exec('COMMIT');
@@ -362,6 +366,7 @@ async function createSqliteAdapter() {
       const alertsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'alerts'").get();
       const templatesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'templates'").get();
       const knowledgeRow = db.prepare("SELECT value_json FROM settings WHERE key = 'knowledge'").get();
+      const playbooksRow = db.prepare("SELECT value_json FROM settings WHERE key = 'playbooks'").get();
       const usersRow = db.prepare("SELECT value_json FROM settings WHERE key = 'users'").get();
       const sessionsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
       return mapRowsToStore({
@@ -374,6 +379,7 @@ async function createSqliteAdapter() {
         alertsJson: alertsRow?.value_json,
         templatesJson: templatesRow?.value_json,
         knowledgeJson: knowledgeRow?.value_json,
+        playbooksJson: playbooksRow?.value_json,
         usersJson: usersRow?.value_json,
         sessionsJson: sessionsRow?.value_json,
       });
@@ -485,6 +491,10 @@ async function createPostgresAdapter(connectionString) {
       );
       await client.query(
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['playbooks', JSON.stringify(store.playbooks || DEFAULT_PLAYBOOKS)]
+      );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['users', JSON.stringify(store.users || createDefaultUsers())]
       );
       await client.query(
@@ -529,6 +539,7 @@ async function createPostgresAdapter(connectionString) {
         alertsJson: settingsMap.alerts,
         templatesJson: settingsMap.templates,
         knowledgeJson: settingsMap.knowledge,
+        playbooksJson: settingsMap.playbooks,
         usersJson: settingsMap.users,
         sessionsJson: settingsMap.sessions,
       });

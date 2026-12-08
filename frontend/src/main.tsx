@@ -133,6 +133,24 @@ interface KnowledgeArticle {
   content: string;
 }
 
+interface AutomationPlaybook {
+  id: string;
+  name: string;
+  enabled: boolean;
+  matchField: 'text' | 'category' | 'channel' | 'email_domain';
+  matchOperator: 'contains' | 'equals';
+  matchValue: string;
+  actions: {
+    setPriority: '' | 'high' | 'normal';
+    forceApproval: boolean;
+    assignTo: string;
+    upgradeContactTier: '' | 'enterprise' | 'vip';
+    addNote: string;
+  };
+  hitCount?: number;
+  lastTriggeredAt?: string | null;
+}
+
 interface Classification {
   category: string;
   priority: 'high' | 'normal';
@@ -141,6 +159,7 @@ interface Classification {
   method?: string;
   sentiment?: string;
   matchedArticles?: { id: string; title: string; category: string }[];
+  matchedPlaybooks?: { id: string; name: string }[];
 }
 
 interface InternalNote {
@@ -400,6 +419,29 @@ function App() {
   const [newKnowledge, setNewKnowledge] = useState({ title: '', category: 'general', keywordsText: '', content: '' });
   const [savingKnowledge, setSavingKnowledge] = useState(false);
   const [kbSearch, setKbSearch] = useState('');
+  const [playbooks, setPlaybooks] = useState<AutomationPlaybook[]>([]);
+  const [savingPlaybook, setSavingPlaybook] = useState(false);
+  const [newPlaybook, setNewPlaybook] = useState<{
+    name: string;
+    matchField: 'text' | 'category' | 'channel' | 'email_domain';
+    matchOperator: 'contains' | 'equals';
+    matchValue: string;
+    setPriority: '' | 'high' | 'normal';
+    forceApproval: boolean;
+    assignTo: string;
+    upgradeContactTier: '' | 'enterprise' | 'vip';
+    addNote: string;
+  }>({
+    name: '',
+    matchField: 'text',
+    matchOperator: 'contains',
+    matchValue: '',
+    setPriority: 'high',
+    forceApproval: true,
+    assignTo: '',
+    upgradeContactTier: '',
+    addNote: '',
+  });
   const [slaSnapshot, setSlaSnapshot] = useState<SlaSnapshot>({
     breachedCount: 0,
     atRiskCount: 0,
@@ -601,6 +643,7 @@ function App() {
         resAlerts,
         resTemplates,
         resKnowledge,
+        resPlaybooks,
         resSla,
         resTeam,
         resUsers,
@@ -617,6 +660,7 @@ function App() {
         fetch(`${API}/api/alerts`, { headers }),
         fetch(`${API}/api/templates`, { headers }),
         fetch(`${API}/api/knowledge`, { headers }),
+        fetch(`${API}/api/playbooks`, { headers }),
         fetch(`${API}/api/sla/breaches`, { headers }),
         fetch(`${API}/api/team`, { headers }),
         hasPerm('manageUsers', activeUser) ? fetch(`${API}/api/users`, { headers }) : Promise.resolve(null),
@@ -649,6 +693,7 @@ function App() {
       if (resAlerts.ok) setAlertsDraft(await resAlerts.json());
       if (resTemplates.ok) setTemplates(await resTemplates.json());
       if (resKnowledge.ok) setKnowledgeArticles(await resKnowledge.json());
+      if (resPlaybooks.ok) setPlaybooks(await resPlaybooks.json());
       if (resSla.ok) setSlaSnapshot(await resSla.json());
       if (resTeam.ok) setTeamMembers(await resTeam.json());
       setManagedUsers(resUsers && resUsers.ok ? await resUsers.json() : []);
@@ -1623,6 +1668,91 @@ function App() {
       if (!res.ok) throw new Error(data.error || 'Could not delete knowledge article.');
       setKnowledgeArticles(data);
       setFeedback({ text: 'Knowledge Base policy removed.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  // Conditional Playbooks CRUD
+  async function handleCreatePlaybook(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to create playbooks.', type: 'error' });
+      return;
+    }
+    setSavingPlaybook(true);
+    try {
+      const res = await fetch(`${API}/api/playbooks`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({
+          name: newPlaybook.name,
+          enabled: true,
+          matchField: newPlaybook.matchField,
+          matchOperator: newPlaybook.matchOperator,
+          matchValue: newPlaybook.matchValue,
+          actions: {
+            setPriority: newPlaybook.setPriority,
+            forceApproval: newPlaybook.forceApproval,
+            assignTo: newPlaybook.assignTo,
+            upgradeContactTier: newPlaybook.upgradeContactTier,
+            addNote: newPlaybook.addNote,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not create playbook.');
+      setPlaybooks(data);
+      setNewPlaybook({
+        name: '',
+        matchField: 'text',
+        matchOperator: 'contains',
+        matchValue: '',
+        setPriority: 'high',
+        forceApproval: true,
+        assignTo: '',
+        upgradeContactTier: '',
+        addNote: '',
+      });
+      setFeedback({ text: 'Conditional automation playbook activated.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingPlaybook(false);
+    }
+  }
+
+  async function handleTogglePlaybook(id: string, enabled: boolean) {
+    if (!hasPerm('manageRules')) return;
+    try {
+      const res = await fetch(`${API}/api/playbooks/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not toggle playbook.');
+      setPlaybooks(data);
+      setFeedback({ text: `Playbook ${enabled ? 'enabled' : 'paused'}.`, type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleDeletePlaybook(id: string) {
+    if (!hasPerm('manageRules')) return;
+    try {
+      const res = await fetch(`${API}/api/playbooks/${id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not delete playbook.');
+      setPlaybooks(data);
+      setFeedback({ text: 'Automation playbook removed.', type: 'success' });
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
@@ -3095,6 +3225,203 @@ function App() {
               <div className="rule-card full-span">
                 <div className="rule-card-head">
                   <div className="draft-title">
+                    <Zap size={15} />
+                    <h3>Conditional Automation Playbooks (If &rarr; Then)</h3>
+                  </div>
+                  <span className="rule-value-pill">{playbooks.filter((p) => p.enabled).length} Active</span>
+                </div>
+                <p className="rule-desc">
+                  Define automatic trigger rules that inspect incoming text, category, channel, or sender domain to prioritize, route, escalate, and annotate inquiries.
+                </p>
+
+                {hasPerm('manageRules') && (
+                  <form onSubmit={handleCreatePlaybook} className="template-create-form">
+                    <div className="create-user-grid">
+                      <div className="form-group">
+                        <label htmlFor="pb-name">Playbook Name</label>
+                        <input
+                          id="pb-name"
+                          required
+                          minLength={2}
+                          placeholder="e.g. Urgent VIP Upgrade"
+                          value={newPlaybook.name}
+                          onChange={(e) => setNewPlaybook({ ...newPlaybook, name: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="pb-field">If Condition Field</label>
+                        <select
+                          id="pb-field"
+                          value={newPlaybook.matchField}
+                          onChange={(e) =>
+                            setNewPlaybook({
+                              ...newPlaybook,
+                              matchField: e.target.value as AutomationPlaybook['matchField'],
+                            })
+                          }
+                        >
+                          <option value="text">Subject / Message Text</option>
+                          <option value="category">AI Category</option>
+                          <option value="channel">Inbound Channel</option>
+                          <option value="email_domain">Sender Email Domain</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="pb-op">Operator</label>
+                        <select
+                          id="pb-op"
+                          value={newPlaybook.matchOperator}
+                          onChange={(e) =>
+                            setNewPlaybook({
+                              ...newPlaybook,
+                              matchOperator: e.target.value as 'contains' | 'equals',
+                            })
+                          }
+                        >
+                          <option value="contains">Contains</option>
+                          <option value="equals">Equals Exactly</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="pb-val">Match Value</label>
+                        <input
+                          id="pb-val"
+                          required
+                          placeholder="e.g. chargeback, acme.io, billing"
+                          value={newPlaybook.matchValue}
+                          onChange={(e) => setNewPlaybook({ ...newPlaybook, matchValue: e.target.value })}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="create-user-grid" style={{ marginTop: 10 }}>
+                      <div className="form-group">
+                        <label htmlFor="pb-prio">Then Set Priority</label>
+                        <select
+                          id="pb-prio"
+                          value={newPlaybook.setPriority}
+                          onChange={(e) =>
+                            setNewPlaybook({
+                              ...newPlaybook,
+                              setPriority: e.target.value as '' | 'high' | 'normal',
+                            })
+                          }
+                        >
+                          <option value="">Keep AI Priority</option>
+                          <option value="high">High Priority</option>
+                          <option value="normal">Normal Priority</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="pb-assign">Then Assign Owner</label>
+                        <select
+                          id="pb-assign"
+                          value={newPlaybook.assignTo}
+                          onChange={(e) => setNewPlaybook({ ...newPlaybook, assignTo: e.target.value })}
+                        >
+                          <option value="">Default Auto-Route</option>
+                          {teamOperatorNames.map((op) => (
+                            <option key={op} value={op}>
+                              {op}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="pb-tier">Then Upgrade CRM Tier</label>
+                        <select
+                          id="pb-tier"
+                          value={newPlaybook.upgradeContactTier}
+                          onChange={(e) =>
+                            setNewPlaybook({
+                              ...newPlaybook,
+                              upgradeContactTier: e.target.value as '' | 'enterprise' | 'vip',
+                            })
+                          }
+                        >
+                          <option value="">No Tier Change</option>
+                          <option value="enterprise">Enterprise Tier</option>
+                          <option value="vip">VIP Tier</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="pb-note">Auto Internal Note (optional)</label>
+                        <input
+                          id="pb-note"
+                          placeholder="Note added when triggered"
+                          value={newPlaybook.addNote}
+                          onChange={(e) => setNewPlaybook({ ...newPlaybook, addNote: e.target.value })}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rules-actions" style={{ marginTop: 10 }}>
+                      <label className="rule-toggle" style={{ marginTop: 0 }}>
+                        <input
+                          type="checkbox"
+                          checked={newPlaybook.forceApproval}
+                          onChange={(e) => setNewPlaybook({ ...newPlaybook, forceApproval: e.target.checked })}
+                        />
+                        <span>Force human approval queue</span>
+                      </label>
+                      <button type="submit" className="btn-primary rules-save-btn" disabled={savingPlaybook}>
+                        <Zap size={13} />
+                        <span>{savingPlaybook ? 'Saving...' : 'Add Playbook'}</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="templates-list">
+                  {playbooks.map((pb) => (
+                    <div className="template-row" key={pb.id}>
+                      <div className="template-row-main">
+                        <div className="template-row-head">
+                          <strong>{pb.name}</strong>
+                          <span className="tag category">
+                            IF {pb.matchField} {pb.matchOperator} &quot;{pb.matchValue}&quot;
+                          </span>
+                          <span className="tag engine">{pb.hitCount || 0} runs</span>
+                          {!pb.enabled && <span className="status-chip rejected">Paused</span>}
+                        </div>
+                        <p>
+                          {[
+                            pb.actions.setPriority ? `Priority: ${pb.actions.setPriority}` : '',
+                            pb.actions.forceApproval ? 'Force Approval' : '',
+                            pb.actions.assignTo ? `Assign: ${pb.actions.assignTo}` : '',
+                            pb.actions.upgradeContactTier ? `Tier -> ${pb.actions.upgradeContactTier.toUpperCase()}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || 'Custom trigger active'}
+                        </p>
+                      </div>
+                      {hasPerm('manageRules') && (
+                        <div className="rules-actions">
+                          <button
+                            type="button"
+                            className="btn-edit-draft"
+                            onClick={() => void handleTogglePlaybook(pb.id, !pb.enabled)}
+                          >
+                            <span>{pb.enabled ? 'Pause' : 'Enable'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-edit-draft"
+                            onClick={() => void handleDeletePlaybook(pb.id)}
+                          >
+                            <Trash2 size={13} />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
+                  <div className="draft-title">
                     <BookOpen size={15} />
                     <h3>Team Quick Response Templates</h3>
                   </div>
@@ -4135,6 +4462,16 @@ function App() {
                                     <span>
                                       Grounded by Knowledge Base:{' '}
                                       {item.classification.matchedArticles!.map((a) => a.title).join(' · ')}
+                                    </span>
+                                  </div>
+                                )}
+
+                                {(item.classification.matchedPlaybooks?.length || 0) > 0 && (
+                                  <div className="kb-grounding-bar" style={{ background: '#fff7ed', borderColor: '#fed7aa', color: '#9a3412' }}>
+                                    <Zap size={13} />
+                                    <span>
+                                      Playbooks Applied:{' '}
+                                      {item.classification.matchedPlaybooks!.map((p) => p.name).join(' · ')}
                                     </span>
                                   </div>
                                 )}
