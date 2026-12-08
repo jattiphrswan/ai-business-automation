@@ -1,0 +1,212 @@
+export type ChannelType = 'web_form' | 'email' | 'whatsapp' | 'stripe_webhook';
+export type UserRole = 'admin' | 'manager' | 'employee' | 'auditor';
+export type PermissionKey =
+  | 'viewAllTickets'
+  | 'createInquiries'
+  | 'editDrafts'
+  | 'approveDrafts'
+  | 'dispatchEmails'
+  | 'assignTickets'
+  | 'archiveTickets'
+  | 'viewContacts'
+  | 'editContacts'
+  | 'viewAnalytics'
+  | 'viewAudit'
+  | 'manageRules'
+  | 'manageWebhooks'
+  | 'exportCsv'
+  | 'manageUsers';
+
+export interface PermissionCheckUser {
+  role: UserRole;
+  active?: boolean;
+  permissions?: Partial<Record<PermissionKey, boolean>>;
+}
+
+export interface FlowInquiry {
+  id: string;
+  name: string;
+  email: string;
+  subject: string;
+  message: string;
+  channel?: ChannelType;
+  status: 'draft_ready' | 'pending_approval' | 'approved' | 'rejected' | 'sent';
+  assignee?: string;
+  archivedAt?: string;
+  slaTargetHours?: number;
+  slaDeadline?: string;
+  createdAt: string;
+  classification: {
+    category: string;
+    priority: 'high' | 'normal';
+    requiresApproval: boolean;
+    confidence: number;
+  };
+}
+
+export interface FlowRules {
+  slaHighPriorityHours: number;
+  slaNormalPriorityHours: number;
+}
+
+export interface InquiryFilterOptions {
+  activeTab: string;
+  selectedContactEmail: string | null;
+  selectedStatus: string;
+  selectedCategory: string;
+  selectedOwner: string;
+  searchQuery: string;
+}
+
+export function hasPermissionForUser(user: PermissionCheckUser | null | undefined, perm: PermissionKey): boolean {
+  if (!user) return false;
+  if (user.active === false) return false;
+  if (user.role === 'admin') return true;
+  return Boolean(user.permissions?.[perm]);
+}
+
+export function interpolateTemplateVars(
+  text: string,
+  item: Pick<FlowInquiry, 'id' | 'name' | 'email' | 'subject' | 'classification'>
+): string {
+  const vars: Record<string, string> = {
+    name: item.name || 'Customer',
+    email: item.email || '',
+    subject: item.subject || '',
+    category: item.classification?.category || 'general',
+    refid: item.id.slice(0, 8),
+  };
+  return text.replace(/\{\{\s*(name|email|subject|category|refId)\s*\}\}/gi, (_m, k: string) => vars[k.toLowerCase()] ?? '');
+}
+
+export function computeSlaBadge(
+  item: Pick<FlowInquiry, 'status' | 'slaTargetHours' | 'slaDeadline' | 'createdAt' | 'classification'>,
+  rules: FlowRules,
+  nowMs = Date.now()
+): { label: string; state: 'met' | 'breached' | 'at-risk' | 'on-track' } {
+  if (item.status === 'sent' || item.status === 'rejected') {
+    return { label: item.status === 'sent' ? 'SLA Met' : 'Closed', state: 'met' };
+  }
+  const targetHours =
+    item.slaTargetHours ||
+    (item.classification.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours);
+  const createdMs = new Date(item.createdAt).getTime();
+  const deadlineMs = item.slaDeadline ? new Date(item.slaDeadline).getTime() : createdMs + targetHours * 3600 * 1000;
+  const remainingMs = deadlineMs - nowMs;
+  const totalMs = targetHours * 3600 * 1000;
+
+  if (remainingMs <= 0) {
+    const overdueHrs = Math.max(1, Math.ceil(Math.abs(remainingMs) / (3600 * 1000)));
+    return { label: `Breached ${overdueHrs}h`, state: 'breached' };
+  }
+  const minsLeft = Math.ceil(remainingMs / 60000);
+  const timeLabel = minsLeft < 60 ? `${minsLeft}m left` : `${Math.ceil(remainingMs / (3600 * 1000))}h left`;
+  return {
+    label: `SLA ${timeLabel}`,
+    state: remainingMs <= totalMs * 0.25 ? 'at-risk' : 'on-track',
+  };
+}
+
+export function filterInquiriesList<T extends FlowInquiry>(inquiries: T[], opts: InquiryFilterOptions): T[] {
+  let list =
+    opts.activeTab === 'archived'
+      ? inquiries.filter((item) => Boolean(item.archivedAt))
+      : inquiries.filter((item) => !item.archivedAt);
+
+  if (opts.activeTab === 'approvals') {
+    list = list.filter((item) => item.status === 'pending_approval');
+  } else if (opts.selectedContactEmail) {
+    list = list.filter((item) => item.email.toLowerCase() === opts.selectedContactEmail!.toLowerCase());
+  }
+
+  if (opts.selectedStatus !== 'all' && opts.activeTab !== 'approvals') {
+    list = list.filter((item) => item.status === opts.selectedStatus);
+  }
+
+  if (opts.selectedCategory !== 'all') {
+    list = list.filter((item) => item.classification.category.toLowerCase() === opts.selectedCategory.toLowerCase());
+  }
+
+  if (opts.selectedOwner === 'unassigned') {
+    list = list.filter((item) => !item.assignee);
+  } else if (opts.selectedOwner !== 'all') {
+    list = list.filter((item) => item.assignee === opts.selectedOwner);
+  }
+
+  if (opts.searchQuery.trim()) {
+    const q = opts.searchQuery.toLowerCase().trim();
+    list = list.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.email.toLowerCase().includes(q) ||
+        item.subject.toLowerCase().includes(q) ||
+        item.message.toLowerCase().includes(q)
+    );
+  }
+
+  return list;
+}
+
+export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRules, nowMs = Date.now()) {
+  const total = inquiries.length;
+  if (total === 0) {
+    return {
+      categories: [] as { name: string; count: number; pct: number }[],
+      highPriorityPct: 0,
+      escalationRate: 0,
+      approvedTotal: 0,
+      sentTotal: 0,
+      rejectionCount: 0,
+      avgConfidence: 0,
+      slaBreachedCount: 0,
+      channels: [] as { name: string; count: number; pct: number }[],
+    };
+  }
+
+  const categoriesCount: Record<string, number> = {};
+  const channelCount: Record<string, number> = {};
+  let highPriorityCount = 0;
+  let escalationCount = 0;
+  let confidenceSum = 0;
+  let slaBreachedCount = 0;
+
+  for (const item of inquiries) {
+    const cat = item.classification.category.toLowerCase();
+    const ch = item.channel || 'web_form';
+    categoriesCount[cat] = (categoriesCount[cat] || 0) + 1;
+    channelCount[ch] = (channelCount[ch] || 0) + 1;
+
+    if (item.classification.priority === 'high') highPriorityCount++;
+    if (item.classification.requiresApproval) escalationCount++;
+    if (computeSlaBadge(item, rules, nowMs).state === 'breached') slaBreachedCount++;
+    confidenceSum += item.classification.confidence || 0.75;
+  }
+
+  const categories = Object.entries(categoriesCount).map(([name, count]) => ({
+    name,
+    count,
+    pct: Math.round((count / total) * 100),
+  }));
+
+  const channels = Object.entries(channelCount).map(([name, count]) => ({
+    name,
+    count,
+    pct: Math.round((count / total) * 100),
+  }));
+
+  const rejectedCount = inquiries.filter((x) => x.status === 'rejected').length;
+  const approvedTotal = inquiries.filter((x) => x.status === 'approved' || x.status === 'sent').length;
+  const sentTotal = inquiries.filter((x) => x.status === 'sent').length;
+
+  return {
+    categories,
+    channels,
+    highPriorityPct: Math.round((highPriorityCount / total) * 100),
+    escalationRate: Math.round((escalationCount / total) * 100),
+    approvedTotal,
+    sentTotal,
+    rejectedCount,
+    avgConfidence: Math.round((confidenceSum / total) * 100),
+    slaBreachedCount,
+  };
+}

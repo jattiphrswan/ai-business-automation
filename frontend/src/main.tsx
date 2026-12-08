@@ -56,6 +56,13 @@ import {
   EyeOff,
 } from 'lucide-react';
 import './styles/app.css';
+import {
+  hasPermissionForUser,
+  interpolateTemplateVars,
+  computeSlaBadge,
+  filterInquiriesList,
+  computeAnalyticsSummary,
+} from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -537,9 +544,7 @@ function App() {
 
   function hasPerm(perm: PermissionKey, userOverride?: AuthUser | null): boolean {
     const actor = userOverride !== undefined ? userOverride : currentUser;
-    if (!actor) return false;
-    if (actor.role === 'admin') return true;
-    return Boolean(actor.permissions?.[perm]);
+    return hasPermissionForUser(actor, perm);
   }
 
   function authHeaders(tokenOverride?: string, includeJson = false): Record<string, string> {
@@ -1080,14 +1085,7 @@ function App() {
   }
 
   function interpolateDraft(text: string, item: Inquiry) {
-    const vars: Record<string, string> = {
-      name: item.name || 'Customer',
-      email: item.email || '',
-      subject: item.subject || '',
-      category: item.classification?.category || 'general',
-      refid: item.id.slice(0, 8),
-    };
-    return text.replace(/\{\{\s*(name|email|subject|category|refId)\s*\}\}/gi, (_m, k) => vars[k.toLowerCase()] ?? '');
+    return interpolateTemplateVars(text, item);
   }
 
   function insertTemplate(templateText: string, item: Inquiry) {
@@ -1313,27 +1311,7 @@ function App() {
   }
 
   function getSlaStatus(item: Inquiry) {
-    if (item.status === 'sent' || item.status === 'rejected') {
-      return { label: item.status === 'sent' ? 'SLA Met' : 'Closed', state: 'met' as const };
-    }
-    const targetHours =
-      item.slaTargetHours ||
-      (item.classification.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours);
-    const createdMs = new Date(item.createdAt).getTime();
-    const deadlineMs = item.slaDeadline ? new Date(item.slaDeadline).getTime() : createdMs + targetHours * 3600 * 1000;
-    const remainingMs = deadlineMs - Date.now();
-    const totalMs = targetHours * 3600 * 1000;
-
-    if (remainingMs <= 0) {
-      const overdueHrs = Math.max(1, Math.ceil(Math.abs(remainingMs) / (3600 * 1000)));
-      return { label: `Breached ${overdueHrs}h`, state: 'breached' as const };
-    }
-    const minsLeft = Math.ceil(remainingMs / 60000);
-    const timeLabel = minsLeft < 60 ? `${minsLeft}m left` : `${Math.ceil(remainingMs / (3600 * 1000))}h left`;
-    return {
-      label: `SLA ${timeLabel}`,
-      state: remainingMs <= totalMs * 0.25 ? ('at-risk' as const) : ('on-track' as const),
-    };
+    return computeSlaBadge(item, rules);
   }
 
   function renderSlaBadge(item: Inquiry) {
@@ -1830,110 +1808,21 @@ function App() {
   }
 
   // Filter & Search Logic
-  const displayedList = useMemo(() => {
-    let list =
-      activeTab === 'archived'
-        ? inquiries.filter((item) => Boolean(item.archivedAt))
-        : inquiries.filter((item) => !item.archivedAt);
-
-    if (activeTab === 'approvals') {
-      list = list.filter((item) => item.status === 'pending_approval');
-    } else if (selectedContactEmail) {
-      list = list.filter((item) => item.email.toLowerCase() === selectedContactEmail.toLowerCase());
-    }
-
-    if (selectedStatus !== 'all' && activeTab !== 'approvals') {
-      list = list.filter((item) => item.status === selectedStatus);
-    }
-
-    if (selectedCategory !== 'all') {
-      list = list.filter((item) => item.classification.category.toLowerCase() === selectedCategory.toLowerCase());
-    }
-
-    if (selectedOwner === 'unassigned') {
-      list = list.filter((item) => !item.assignee);
-    } else if (selectedOwner !== 'all') {
-      list = list.filter((item) => item.assignee === selectedOwner);
-    }
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      list = list.filter(
-        (item) =>
-          item.name.toLowerCase().includes(q) ||
-          item.email.toLowerCase().includes(q) ||
-          item.subject.toLowerCase().includes(q) ||
-          item.message.toLowerCase().includes(q)
-      );
-    }
-
-    return list;
-  }, [inquiries, activeTab, selectedContactEmail, selectedStatus, selectedCategory, selectedOwner, searchQuery]);
+  const displayedList = useMemo(
+    () =>
+      filterInquiriesList(inquiries, {
+        activeTab,
+        selectedContactEmail,
+        selectedStatus,
+        selectedCategory,
+        selectedOwner,
+        searchQuery,
+      }),
+    [inquiries, activeTab, selectedContactEmail, selectedStatus, selectedCategory, selectedOwner, searchQuery]
+  );
 
   // Analytics Computation
-  const analyticsData = useMemo(() => {
-    const total = inquiries.length;
-    if (total === 0) {
-      return {
-        categories: [],
-        highPriorityPct: 0,
-        escalationRate: 0,
-        approvedTotal: 0,
-        sentTotal: 0,
-        rejectionCount: 0,
-        avgConfidence: 0,
-        slaBreachedCount: 0,
-        channels: [],
-      };
-    }
-
-    const categoriesCount: Record<string, number> = {};
-    const channelCount: Record<string, number> = {};
-    let highPriorityCount = 0;
-    let escalationCount = 0;
-    let confidenceSum = 0;
-    let slaBreachedCount = 0;
-
-    inquiries.forEach((item) => {
-      const cat = item.classification.category.toLowerCase();
-      const ch = item.channel || 'web_form';
-      categoriesCount[cat] = (categoriesCount[cat] || 0) + 1;
-      channelCount[ch] = (channelCount[ch] || 0) + 1;
-
-      if (item.classification.priority === 'high') highPriorityCount++;
-      if (item.classification.requiresApproval) escalationCount++;
-      if (getSlaStatus(item).state === 'breached') slaBreachedCount++;
-      confidenceSum += item.classification.confidence || 0.75;
-    });
-
-    const categories = Object.entries(categoriesCount).map(([name, count]) => ({
-      name,
-      count,
-      pct: Math.round((count / total) * 100),
-    }));
-
-    const channels = Object.entries(channelCount).map(([name, count]) => ({
-      name,
-      count,
-      pct: Math.round((count / total) * 100),
-    }));
-
-    const rejectedCount = inquiries.filter((x) => x.status === 'rejected').length;
-    const approvedTotal = inquiries.filter((x) => x.status === 'approved' || x.status === 'sent').length;
-    const sentTotal = inquiries.filter((x) => x.status === 'sent').length;
-
-    return {
-      categories,
-      channels,
-      highPriorityPct: Math.round((highPriorityCount / total) * 100),
-      escalationRate: Math.round((escalationCount / total) * 100),
-      approvedTotal,
-      sentTotal,
-      rejectedCount,
-      avgConfidence: Math.round((confidenceSum / total) * 100),
-      slaBreachedCount,
-    };
-  }, [inquiries, rules]);
+  const analyticsData = useMemo(() => computeAnalyticsSummary(inquiries, rules), [inquiries, rules]);
 
   // Channel Icon helper
   function renderChannelBadge(channel?: ChannelType) {
