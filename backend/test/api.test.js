@@ -802,4 +802,43 @@ describe('FlowPilot Backend Integration Suite', () => {
       }
     }
   });
+
+  it('manages knowledge base policies and grounds AI drafts automatically', async () => {
+    const initial = await api('/api/knowledge', 'GET', auth(sarahToken));
+    assert.equal(initial.status, 200);
+    assert.ok(initial.data.length >= 4);
+
+    const auditorAdd = await api('/api/knowledge', 'POST', auth(auditorToken), {
+      title: 'Blocked KB', category: 'general', keywords: ['blocked'], content: 'Auditors have read-only access.',
+    });
+    assert.equal(auditorAdd.status, 403);
+
+    const createdKb = await api('/api/knowledge', 'POST', auth(sarahToken), {
+      title: 'SAML SSO Configuration Guide',
+      category: 'account',
+      keywords: ['saml', 'idp', 'okta'],
+      content: 'Upload your IdP metadata XML under Workspace Security -> Single Sign-On and verify the ACS URL.',
+    });
+    assert.equal(createdKb.status, 201);
+    const addedArticle = createdKb.data.find((k) => k.title === 'SAML SSO Configuration Guide');
+    assert.ok(addedArticle);
+
+    const groundedTicket = await api('/api/inquiries', 'POST', auth(sarahToken), {
+      name: 'Okta Admin',
+      email: 'sso@enterprise.io',
+      subject: 'Need SAML SSO IdP setup steps',
+      message: 'Where do we upload our Okta SAML metadata XML to enable SSO login?',
+    });
+    assert.equal(groundedTicket.status, 201);
+    assert.ok(Array.isArray(groundedTicket.data.classification.matchedArticles));
+    assert.equal(groundedTicket.data.classification.matchedArticles[0].id, addedArticle.id);
+    assert.match(groundedTicket.data.draft, /IdP metadata XML/);
+
+    const empDel = await api(`/api/knowledge/${addedArticle.id}`, 'DELETE', auth(sarahToken));
+    assert.equal(empDel.status, 403);
+
+    const mgrDel = await api(`/api/knowledge/${addedArticle.id}`, 'DELETE', auth(managerToken));
+    assert.equal(mgrDel.status, 200);
+    assert.equal(mgrDel.data.some((k) => k.id === addedArticle.id), false);
+  });
 });

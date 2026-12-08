@@ -74,6 +74,41 @@ export const DEFAULT_TEMPLATES = [
   },
 ];
 
+export const DEFAULT_KNOWLEDGE = [
+  {
+    id: 'kb-refund',
+    title: 'Refund & Chargeback SLA Policy',
+    category: 'billing',
+    keywords: ['refund', 'chargeback', 'invoice', 'billing', 'credit'],
+    content:
+      'Eligible refund requests are reviewed within 24 hours and credited back to the original payment method within 3-5 business days.',
+  },
+  {
+    id: 'kb-sla',
+    title: 'Enterprise Multi-Region SLA Tiers',
+    category: 'sales',
+    keywords: ['enterprise', 'sla', 'pricing', 'quote', 'failover', 'multi-region'],
+    content:
+      'FlowPilot Enterprise plans include 99.99% uptime SLA guarantees, active-active multi-region failover, SSO/SAML, and dedicated onboarding starting at 50 seats.',
+  },
+  {
+    id: 'kb-2fa',
+    title: '2FA Lockout & Hardware Key Recovery',
+    category: 'account',
+    keywords: ['2fa', 'authenticator', 'locked', 'password', 'login', 'reset', 'hardware'],
+    content:
+      'For 2FA lockouts or hardware key resets, verify account domain ownership or backup recovery codes with an Admin before issuing a temporary recovery token.',
+  },
+  {
+    id: 'kb-outage',
+    title: 'Production Outage Escalation Protocol',
+    category: 'support',
+    keywords: ['outage', 'timeout', 'crash', 'down', 'error', 'bug'],
+    content:
+      'Production gateway outages and critical errors escalate immediately to senior engineering with status updates shared every 30 minutes.',
+  },
+];
+
 const TABLE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS contacts (
     id TEXT PRIMARY KEY,
@@ -152,12 +187,13 @@ function loadSeedData() {
     rules: mergeRules(raw.rules),
     webhookSecret: process.env.WEBHOOK_SECRET || raw.webhookSecret || DEFAULT_WEBHOOK_SECRET,
     webhookLogs: raw.webhookLogs || [],
+    knowledge: raw.knowledge || [...DEFAULT_KNOWLEDGE],
     users: raw.users || createDefaultUsers(),
     sessions: raw.sessions || [],
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, usersJson, sessionsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, usersJson, sessionsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -216,6 +252,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     webhookSecret: secretJson ? JSON.parse(secretJson) : DEFAULT_WEBHOOK_SECRET,
     alerts: { ...DEFAULT_ALERTS, ...(alertsJson ? JSON.parse(alertsJson) : {}) },
     templates: templatesJson ? JSON.parse(templatesJson) : [...DEFAULT_TEMPLATES],
+    knowledge: knowledgeJson ? JSON.parse(knowledgeJson) : [...DEFAULT_KNOWLEDGE],
     users: usersJson ? JSON.parse(usersJson) : createDefaultUsers(),
     sessions: sessionsJson ? JSON.parse(sessionsJson) : [],
   };
@@ -296,6 +333,7 @@ async function createSqliteAdapter() {
       upsert.run('webhookSecret', JSON.stringify(store.webhookSecret || DEFAULT_WEBHOOK_SECRET));
       upsert.run('alerts', JSON.stringify({ ...DEFAULT_ALERTS, ...(store.alerts || {}) }));
       upsert.run('templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES));
+      upsert.run('knowledge', JSON.stringify(store.knowledge || DEFAULT_KNOWLEDGE));
       upsert.run('users', JSON.stringify(store.users || createDefaultUsers()));
       upsert.run('sessions', JSON.stringify((store.sessions || []).slice(0, 100)));
       db.exec('COMMIT');
@@ -323,6 +361,7 @@ async function createSqliteAdapter() {
       const secretRow = db.prepare("SELECT value_json FROM settings WHERE key = 'webhookSecret'").get();
       const alertsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'alerts'").get();
       const templatesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'templates'").get();
+      const knowledgeRow = db.prepare("SELECT value_json FROM settings WHERE key = 'knowledge'").get();
       const usersRow = db.prepare("SELECT value_json FROM settings WHERE key = 'users'").get();
       const sessionsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
       return mapRowsToStore({
@@ -334,6 +373,7 @@ async function createSqliteAdapter() {
         secretJson: secretRow?.value_json,
         alertsJson: alertsRow?.value_json,
         templatesJson: templatesRow?.value_json,
+        knowledgeJson: knowledgeRow?.value_json,
         usersJson: usersRow?.value_json,
         sessionsJson: sessionsRow?.value_json,
       });
@@ -441,6 +481,10 @@ async function createPostgresAdapter(connectionString) {
       );
       await client.query(
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['knowledge', JSON.stringify(store.knowledge || DEFAULT_KNOWLEDGE)]
+      );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['users', JSON.stringify(store.users || createDefaultUsers())]
       );
       await client.query(
@@ -484,6 +528,7 @@ async function createPostgresAdapter(connectionString) {
         secretJson: settingsMap.webhookSecret,
         alertsJson: settingsMap.alerts,
         templatesJson: settingsMap.templates,
+        knowledgeJson: settingsMap.knowledge,
         usersJson: settingsMap.users,
         sessionsJson: settingsMap.sessions,
       });

@@ -118,6 +118,14 @@ const PERMISSION_META: { key: PermissionKey; label: string; hint: string }[] = [
   { key: 'manageUsers', label: 'Admin User Access', hint: 'Create accounts & toggle permissions' },
 ];
 
+interface KnowledgeArticle {
+  id: string;
+  title: string;
+  category: string;
+  keywords: string[];
+  content: string;
+}
+
 interface Classification {
   category: string;
   priority: 'high' | 'normal';
@@ -125,6 +133,7 @@ interface Classification {
   confidence: number;
   method?: string;
   sentiment?: string;
+  matchedArticles?: { id: string; title: string; category: string }[];
 }
 
 interface InternalNote {
@@ -380,6 +389,10 @@ function App() {
   const [templates, setTemplates] = useState<ResponseTemplate[]>(DEFAULT_TEMPLATES);
   const [newTemplate, setNewTemplate] = useState({ name: '', category: 'general', text: '' });
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [knowledgeArticles, setKnowledgeArticles] = useState<KnowledgeArticle[]>([]);
+  const [newKnowledge, setNewKnowledge] = useState({ title: '', category: 'general', keywordsText: '', content: '' });
+  const [savingKnowledge, setSavingKnowledge] = useState(false);
+  const [kbSearch, setKbSearch] = useState('');
   const [slaSnapshot, setSlaSnapshot] = useState<SlaSnapshot>({
     breachedCount: 0,
     atRiskCount: 0,
@@ -389,7 +402,7 @@ function App() {
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
   const [activeTab, setActiveTab] = useState<
-    'inquiries' | 'approvals' | 'archived' | 'contacts' | 'audit' | 'analytics' | 'rules' | 'webhooks' | 'users'
+    'inquiries' | 'approvals' | 'archived' | 'contacts' | 'knowledge' | 'audit' | 'analytics' | 'rules' | 'webhooks' | 'users'
   >('inquiries');
   const [rules, setRules] = useState<RulesConfig>(DEFAULT_RULES);
   const [rulesDraft, setRulesDraft] = useState<RulesConfig>(DEFAULT_RULES);
@@ -582,6 +595,7 @@ function App() {
         resHealth,
         resAlerts,
         resTemplates,
+        resKnowledge,
         resSla,
         resTeam,
         resUsers,
@@ -597,6 +611,7 @@ function App() {
         fetch(`${API}/api/health`),
         fetch(`${API}/api/alerts`, { headers }),
         fetch(`${API}/api/templates`, { headers }),
+        fetch(`${API}/api/knowledge`, { headers }),
         fetch(`${API}/api/sla/breaches`, { headers }),
         fetch(`${API}/api/team`, { headers }),
         hasPerm('manageUsers', activeUser) ? fetch(`${API}/api/users`, { headers }) : Promise.resolve(null),
@@ -628,6 +643,7 @@ function App() {
       );
       if (resAlerts.ok) setAlertsDraft(await resAlerts.json());
       if (resTemplates.ok) setTemplates(await resTemplates.json());
+      if (resKnowledge.ok) setKnowledgeArticles(await resKnowledge.json());
       if (resSla.ok) setSlaSnapshot(await resSla.json());
       if (resTeam.ok) setTeamMembers(await resTeam.json());
       setManagedUsers(resUsers && resUsers.ok ? await resUsers.json() : []);
@@ -1579,6 +1595,62 @@ function App() {
     }
   }
 
+  // Knowledge Base CRUD (Policy Grounding for AI Drafts)
+  async function handleCreateKnowledge(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Draft permission is required to add Knowledge Base policies.', type: 'error' });
+      return;
+    }
+    const keywords = newKnowledge.keywordsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setSavingKnowledge(true);
+    try {
+      const res = await fetch(`${API}/api/knowledge`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({
+          title: newKnowledge.title,
+          category: newKnowledge.category,
+          keywords,
+          content: newKnowledge.content,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save knowledge policy.');
+      setKnowledgeArticles(data);
+      setNewKnowledge({ title: '', category: 'general', keywordsText: '', content: '' });
+      setFeedback({ text: 'Knowledge Base policy saved and indexed for AI drafting.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingKnowledge(false);
+    }
+  }
+
+  async function handleDeleteKnowledge(id: string) {
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to delete Knowledge Base articles.', type: 'error' });
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/knowledge/${id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not delete knowledge article.');
+      setKnowledgeArticles(data);
+      setFeedback({ text: 'Knowledge Base policy removed.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
   // Ticket Ownership & Internal Team Notes
   async function handleAssignTicket(id: string, assignee: string) {
     if (!hasPerm('assignTickets')) {
@@ -2104,6 +2176,19 @@ function App() {
               <span>Rules &amp; SLA</span>
             </button>
           )}
+
+          <button
+            className={`nav-item ${activeTab === 'knowledge' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveTab('knowledge');
+              setSelectedContactEmail(null);
+              setMobileMenuOpen(false);
+            }}
+          >
+            <BookOpen size={18} />
+            <span>Knowledge Base</span>
+            <span className="badge">{knowledgeArticles.length}</span>
+          </button>
 
           {(hasPerm('manageWebhooks') || hasPerm('viewAudit')) && (
             <button
@@ -3206,6 +3291,135 @@ function App() {
               </div>
             </div>
           </section>
+        ) : activeTab === 'knowledge' ? (
+          /* VIEW 3.55: AI KNOWLEDGE BASE & COMPANY POLICIES */
+          <section className="card full-width">
+            <div className="card-header space-between">
+              <div>
+                <h2>AI Knowledge Base &amp; Policy Grounding</h2>
+                <p>
+                  Company policies automatically matched into new AI drafts and tone rewrites by keyword and category.
+                </p>
+              </div>
+              <span className="rule-value-pill">{knowledgeArticles.length} Policies Indexed</span>
+            </div>
+
+            <div className="filter-toolbar" style={{ marginBottom: 16 }}>
+              <div className="search-box">
+                <Search size={15} />
+                <input
+                  type="text"
+                  placeholder="Search policies by title, keyword, or content..."
+                  value={kbSearch}
+                  onChange={(e) => setKbSearch(e.target.value)}
+                />
+                {kbSearch && (
+                  <button className="search-clear" onClick={() => setKbSearch('')}>
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {hasPerm('editDrafts') && (
+              <form onSubmit={handleCreateKnowledge} className="create-user-panel">
+                <h3>Add Knowledge Policy</h3>
+                <div className="sla-inputs">
+                  <div className="form-group">
+                    <label htmlFor="kb-title">Policy Title</label>
+                    <input
+                      id="kb-title"
+                      required
+                      minLength={2}
+                      maxLength={120}
+                      placeholder="e.g. Annual Contract Cancellation Policy"
+                      value={newKnowledge.title}
+                      onChange={(e) => setNewKnowledge({ ...newKnowledge, title: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="kb-cat">Category</label>
+                    <select
+                      id="kb-cat"
+                      value={newKnowledge.category}
+                      onChange={(e) => setNewKnowledge({ ...newKnowledge, category: e.target.value })}
+                    >
+                      {ALL_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="form-group">
+                  <label htmlFor="kb-keywords">Trigger Keywords (comma-separated)</label>
+                  <input
+                    id="kb-keywords"
+                    placeholder="e.g. refund, cancel, annual, invoice"
+                    value={newKnowledge.keywordsText}
+                    onChange={(e) => setNewKnowledge({ ...newKnowledge, keywordsText: e.target.value })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="kb-content">Approved Policy Text (used directly in AI replies)</label>
+                  <textarea
+                    id="kb-content"
+                    required
+                    minLength={10}
+                    rows={3}
+                    placeholder="Provide clear, verified policy guidance for AI drafts..."
+                    value={newKnowledge.content}
+                    onChange={(e) => setNewKnowledge({ ...newKnowledge, content: e.target.value })}
+                  />
+                </div>
+                <button type="submit" className="btn-primary rules-save-btn" disabled={savingKnowledge}>
+                  <Save size={14} />
+                  <span>{savingKnowledge ? 'Saving Policy...' : 'Add Policy to Knowledge Base'}</span>
+                </button>
+              </form>
+            )}
+
+            <div className="templates-list">
+              {knowledgeArticles
+                .filter((k) => {
+                  if (!kbSearch.trim()) return true;
+                  const q = kbSearch.toLowerCase().trim();
+                  return `${k.title} ${k.category} ${k.keywords.join(' ')} ${k.content}`.toLowerCase().includes(q);
+                })
+                .map((article) => (
+                  <div className="template-row" key={article.id}>
+                    <div className="template-row-main">
+                      <div className="template-row-head">
+                        <strong>{article.title}</strong>
+                        <span className="tag category">{article.category}</span>
+                      </div>
+                      <p>{article.content}</p>
+                      {article.keywords?.length > 0 && (
+                        <div className="kb-keywords">
+                          {article.keywords.map((kw) => (
+                            <span key={kw} className="tag engine">
+                              #{kw}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    {hasPerm('manageRules') && (
+                      <button
+                        type="button"
+                        className="btn-edit-draft"
+                        onClick={() => void handleDeleteKnowledge(article.id)}
+                        title="Delete policy article"
+                      >
+                        <Trash2 size={13} />
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+            </div>
+          </section>
         ) : activeTab === 'webhooks' ? (
           /* VIEW 3.6: INBOUND WEBHOOK ENDPOINT & LIVE PAYLOAD DEBUGGER */
           <section className="card full-width">
@@ -4025,6 +4239,16 @@ function App() {
                                       </div>
                                     )}
                                 </div>
+
+                                {(item.classification.matchedArticles?.length || 0) > 0 && (
+                                  <div className="kb-grounding-bar">
+                                    <BookOpen size={13} />
+                                    <span>
+                                      Grounded by Knowledge Base:{' '}
+                                      {item.classification.matchedArticles!.map((a) => a.title).join(' · ')}
+                                    </span>
+                                  </div>
+                                )}
 
                                 {isEditingThisDraft ? (
                                   <div className="draft-editor">

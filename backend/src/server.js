@@ -131,6 +131,13 @@ const verifyMailerSchema = z.object({
   testEmail: z.string().trim().email('Valid email address is required').optional(),
 });
 
+const knowledgeSchema = z.object({
+  title: z.string().trim().min(2, 'Article title is required').max(120),
+  category: z.enum(['billing', 'sales', 'support', 'account', 'general']).default('general'),
+  keywords: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
+  content: z.string().trim().min(10, 'Policy content must be at least 10 characters').max(2000),
+});
+
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
   action: z.enum(['approve', 'send', 'assign', 'archive', 'restore']),
@@ -667,6 +674,56 @@ app.get('/api/templates', wrap(async (req, res) => {
   res.json(auth.store.templates);
 }));
 
+app.get('/api/knowledge', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(auth.store.knowledge || []);
+}));
+
+app.post('/api/knowledge', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'editDrafts', res, 'Creating knowledge base articles requires draft permission.')) {
+    return;
+  }
+
+  const parsed = knowledgeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid knowledge article', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const created = { id: `kb-${crypto.randomUUID().slice(0, 8)}`, ...parsed.data };
+  store.knowledge = [created, ...(store.knowledge || [])];
+  logAudit(store, 'knowledge_created', created.id, {
+    title: created.title,
+    category: created.category,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.status(201).json(store.knowledge);
+}));
+
+app.delete('/api/knowledge/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Deleting knowledge base articles requires rules permission.')) {
+    return;
+  }
+
+  const { store, user } = auth;
+  const exists = (store.knowledge || []).some((k) => k.id === req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Knowledge article not found' });
+
+  store.knowledge = (store.knowledge || []).filter((k) => k.id !== req.params.id);
+  logAudit(store, 'knowledge_deleted', req.params.id, { actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.knowledge);
+}));
+
 // Quick Response Templates Manager
 app.post('/api/templates', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -1054,7 +1111,7 @@ async function ingestInquiry(store, data, source = 'ui') {
     contact.updatedAt = now;
   }
 
-  const aiResult = await analyzeAndDraft(data.name, data.subject, data.message);
+  const aiResult = await analyzeAndDraft(data.name, data.subject, data.message, store.knowledge || []);
   const rules = store.rules || DEFAULT_RULES;
   const isVip = contact.tier === 'vip';
   const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
@@ -1084,6 +1141,7 @@ async function ingestInquiry(store, data, source = 'ui') {
       sentiment: aiResult.sentiment,
       confidence: aiResult.confidence,
       method: aiResult.method,
+      ...(aiResult.matchedArticles?.length ? { matchedArticles: aiResult.matchedArticles } : {}),
     },
     draft: aiResult.draft,
     status,
@@ -1213,9 +1271,12 @@ app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Cannot regenerate an already approved or sent response' });
   }
 
-  const result = await regenerateDraft(inquiry, parsed.data.tone);
+  const result = await regenerateDraft(inquiry, parsed.data.tone, store.knowledge || []);
   inquiry.draft = result.draft;
   inquiry.classification.method = result.method;
+  if (result.matchedArticles?.length) {
+    inquiry.classification.matchedArticles = result.matchedArticles;
+  }
   inquiry.updatedAt = new Date().toISOString();
 
   logAudit(store, 'draft_regenerated', inquiry.id, {
@@ -1383,7 +1444,7 @@ async function appendCustomerReply(store, inquiry, replyMessage, source = 'ui', 
     at: now,
   });
 
-  const aiResult = await analyzeAndDraft(inquiry.name, inquiry.subject, replyMessage);
+  const aiResult = await analyzeAndDraft(inquiry.name, inquiry.subject, replyMessage, store.knowledge || []);
   const rules = store.rules || DEFAULT_RULES;
   const contact = (store.contacts || []).find((c) => c.id === inquiry.contactId);
   const isVip = contact?.tier === 'vip';
@@ -1404,6 +1465,7 @@ async function appendCustomerReply(store, inquiry, replyMessage, source = 'ui', 
     sentiment: aiResult.sentiment,
     confidence: aiResult.confidence,
     method: aiResult.method,
+    ...(aiResult.matchedArticles?.length ? { matchedArticles: aiResult.matchedArticles } : {}),
   };
   inquiry.draft = aiResult.draft;
   inquiry.isEdited = false;

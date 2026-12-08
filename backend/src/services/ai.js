@@ -15,7 +15,33 @@ const categoryKeywords = [
 const sensitiveTerms = ['refund', 'legal', 'lawsuit', 'lawyer', 'delete my data', 'security breach', 'chargeback', 'cancel contract'];
 const urgentTerms = ['urgent', 'asap', 'emergency', 'outage', 'critical', 'immediately', 'down'];
 
-function localAnalyze(name, subject, message) {
+/**
+ * Matches relevant Knowledge Base articles using keyword overlap and category relevance.
+ */
+export function matchKnowledgeArticles(text, category = '', knowledgeBase = []) {
+  if (!Array.isArray(knowledgeBase) || knowledgeBase.length === 0) return [];
+  const haystack = String(text || '').toLowerCase();
+  const scored = [];
+
+  for (const article of knowledgeBase) {
+    if (!article || !article.title || !article.content) continue;
+    const keywords = Array.isArray(article.keywords) ? article.keywords : [];
+    const hits = keywords.filter((kw) => kw && haystack.includes(String(kw).toLowerCase())).length;
+    const catMatch = category && article.category === category ? 1 : 0;
+    const score = hits * 3 + catMatch;
+    if (hits > 0 || (catMatch && haystack.length > 0)) {
+      scored.push({ article, score, hits });
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .filter((entry) => entry.hits > 0 || scored[0]?.hits === 0)
+    .slice(0, 2)
+    .map((entry) => entry.article);
+}
+
+function localAnalyze(name, subject, message, knowledgeBase = []) {
   const text = `${subject} ${message}`.toLowerCase();
   const category = categoryKeywords.find((group) => group.terms.some((term) => text.includes(term)))?.category || 'general';
   const isSensitive = sensitiveTerms.some((term) => text.includes(term));
@@ -31,7 +57,9 @@ function localAnalyze(name, subject, message) {
     general: 'We have received your message and our team will follow up as soon as possible.',
   };
 
-  const draft = `Hi ${name},\n\nThank you for reaching out regarding "${subject}".\n\n${categoryLines[category] || categoryLines.general}\n\nBest regards,\nCustomer Operations Team`;
+  const matched = matchKnowledgeArticles(text, category, knowledgeBase);
+  const policyBlock = matched.length > 0 ? `\n\nReference Policy (${matched[0].title}): ${matched[0].content}` : '';
+  const draft = `Hi ${name},\n\nThank you for reaching out regarding "${subject}".\n\n${categoryLines[category] || categoryLines.general}${policyBlock}\n\nBest regards,\nCustomer Operations Team`;
 
   return {
     category,
@@ -41,16 +69,20 @@ function localAnalyze(name, subject, message) {
     confidence: 0.75,
     method: 'rules-engine',
     draft,
+    matchedArticles: matched.map((m) => ({ id: m.id, title: m.title, category: m.category })),
   };
 }
 
 // Call Google Gemini API
-async function callGemini(apiKey, name, subject, message) {
+async function callGemini(apiKey, name, subject, message, matched = []) {
+  const kbContext = matched.length
+    ? `\nCompany Knowledge Base Policies to reference accurately:\n${matched.map((m) => `- ${m.title}: ${m.content}`).join('\n')}`
+    : '';
   const prompt = `You are an AI customer operations assistant. Analyze the incoming customer inquiry and draft a helpful, professional response.
 
 Customer Name: ${name}
 Subject: ${subject}
-Message: ${message}
+Message: ${message}${kbContext}
 
 Respond ONLY with valid JSON in this exact structure:
 {
@@ -88,16 +120,20 @@ Respond ONLY with valid JSON in this exact structure:
     confidence: parsed.confidence || 0.95,
     method: 'gemini-2.0-flash',
     draft: parsed.draft,
+    matchedArticles: matched.map((m) => ({ id: m.id, title: m.title, category: m.category })),
   };
 }
 
 // Call OpenAI API
-async function callOpenAI(apiKey, name, subject, message) {
+async function callOpenAI(apiKey, name, subject, message, matched = []) {
+  const kbContext = matched.length
+    ? `\nRelevant Company Policies:\n${matched.map((m) => `- ${m.title}: ${m.content}`).join('\n')}`
+    : '';
   const prompt = `Analyze this customer inquiry and return JSON with keys: category (billing|sales|support|account|general), priority (high|normal), requiresApproval (boolean, true for refunds, legal, severe bugs), sentiment (positive|neutral|negative), draft (professional email reply).
 
 Customer: ${name}
 Subject: ${subject}
-Message: ${message}`;
+Message: ${message}${kbContext}`;
 
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -127,6 +163,7 @@ Message: ${message}`;
     confidence: 0.96,
     method: 'gpt-4o-mini',
     draft: parsed.draft,
+    matchedArticles: matched.map((m) => ({ id: m.id, title: m.title, category: m.category })),
   };
 }
 
@@ -135,15 +172,18 @@ function isUsableKey(key) {
 }
 
 /**
- * Main export: Analyzes the inquiry and drafts a response.
+ * Main export: Analyzes the inquiry and drafts a response grounded in Knowledge Base policies.
  */
-export async function analyzeAndDraft(name, subject, message) {
+export async function analyzeAndDraft(name, subject, message, knowledgeBase = []) {
   const geminiKey = process.env.GEMINI_API_KEY;
   const openaiKey = process.env.OPENAI_API_KEY;
+  const text = `${subject} ${message}`.toLowerCase();
+  const predictedCat = categoryKeywords.find((group) => group.terms.some((term) => text.includes(term)))?.category || 'general';
+  const matched = matchKnowledgeArticles(text, predictedCat, knowledgeBase);
 
   if (isUsableKey(geminiKey)) {
     try {
-      return await callGemini(geminiKey, name, subject, message);
+      return await callGemini(geminiKey, name, subject, message, matched);
     } catch (err) {
       console.warn('Gemini call failed, falling back to local engine:', err.message);
     }
@@ -151,16 +191,16 @@ export async function analyzeAndDraft(name, subject, message) {
 
   if (isUsableKey(openaiKey)) {
     try {
-      return await callOpenAI(openaiKey, name, subject, message);
+      return await callOpenAI(openaiKey, name, subject, message, matched);
     } catch (err) {
       console.warn('OpenAI call failed, falling back to local engine:', err.message);
     }
   }
 
-  return localAnalyze(name, subject, message);
+  return localAnalyze(name, subject, message, knowledgeBase);
 }
 
-function localRegenerate(inquiry, tone) {
+function localRegenerate(inquiry, tone, matched = []) {
   const name = inquiry.name || 'Customer';
   const subject = inquiry.subject || 'your request';
   const category = inquiry.classification?.category || 'general';
@@ -191,27 +231,34 @@ function localRegenerate(inquiry, tone) {
 
   const selected = bodies[tone] || bodies.professional;
   const paragraph = selected[category] || selected.general;
+  const kbLine = matched.length > 0 ? `\n\n${tone === 'concise' ? matched[0].title : `Reference Policy (${matched[0].title})`}: ${matched[0].content}` : '';
   const greeting = tone === 'concise' ? `Hi ${name},` : `Hi ${name},\n`;
   const closing = tone === 'concise' ? 'Best,\nFlowPilot Ops' : 'Best regards,\nCustomer Operations Team';
 
   return {
-    draft: `${greeting}\n${paragraph}\n\n${closing}`,
+    draft: `${greeting}\n${paragraph}${kbLine}\n\n${closing}`,
     method: `rules-${tone}`,
+    matchedArticles: matched.map((m) => ({ id: m.id, title: m.title, category: m.category })),
   };
 }
 
 /**
- * Regenerates a draft response using the requested tone.
+ * Regenerates a draft response using the requested tone, grounded in Knowledge Base policies.
  */
-export async function regenerateDraft(inquiry, tone = 'professional') {
+export async function regenerateDraft(inquiry, tone = 'professional', knowledgeBase = []) {
   const geminiKey = process.env.GEMINI_API_KEY;
   const openaiKey = process.env.OPENAI_API_KEY;
+  const category = inquiry.classification?.category || 'general';
+  const matched = matchKnowledgeArticles(`${inquiry.subject} ${inquiry.message}`, category, knowledgeBase);
+  const kbNote = matched.length
+    ? `\nCompany Policies:\n${matched.map((m) => `- ${m.title}: ${m.content}`).join('\n')}`
+    : '';
   const prompt = `Rewrite a customer support reply in a ${tone} tone. Keep it accurate, polite, and concise.
 
 Customer Name: ${inquiry.name}
 Subject: ${inquiry.subject}
 Original Message: ${inquiry.message}
-Category: ${inquiry.classification?.category || 'general'}
+Category: ${category}${kbNote}
 
 Respond ONLY with JSON: { "draft": "..." }`;
 
@@ -229,7 +276,13 @@ Respond ONLY with JSON: { "draft": "..." }`;
       if (res.ok) {
         const data = await res.json();
         const parsed = JSON.parse(data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
-        if (parsed.draft) return { draft: parsed.draft, method: `gemini-${tone}` };
+        if (parsed.draft) {
+          return {
+            draft: parsed.draft,
+            method: `gemini-${tone}`,
+            matchedArticles: matched.map((m) => ({ id: m.id, title: m.title, category: m.category })),
+          };
+        }
       }
     } catch (err) {
       console.warn('Gemini regenerate failed, falling back locally:', err.message);
@@ -250,12 +303,18 @@ Respond ONLY with JSON: { "draft": "..." }`;
       if (res.ok) {
         const data = await res.json();
         const parsed = JSON.parse(data?.choices?.[0]?.message?.content || '{}');
-        if (parsed.draft) return { draft: parsed.draft, method: `openai-${tone}` };
+        if (parsed.draft) {
+          return {
+            draft: parsed.draft,
+            method: `openai-${tone}`,
+            matchedArticles: matched.map((m) => ({ id: m.id, title: m.title, category: m.category })),
+          };
+        }
       }
     } catch (err) {
       console.warn('OpenAI regenerate failed, falling back locally:', err.message);
     }
   }
 
-  return localRegenerate(inquiry, tone);
+  return localRegenerate(inquiry, tone, matched);
 }
