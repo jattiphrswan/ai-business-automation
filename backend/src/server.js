@@ -22,10 +22,17 @@ import {
 } from './services/auth.js';
 
 const app = express();
+app.set('trust proxy', 1);
 const port = Number(process.env.PORT || 4000);
 const frontendOrigin = process.env.FRONTEND_ORIGIN || 'http://localhost:5173';
 const allowedOrigins = new Set(
-  [frontendOrigin, process.env.RENDER_EXTERNAL_URL, 'http://localhost:5173'].filter(Boolean)
+  [
+    frontendOrigin,
+    process.env.RENDER_EXTERNAL_URL,
+    'http://localhost:5173',
+    'http://localhost:4000',
+    ...(process.env.CORS_ORIGINS || '').split(',').map((s) => s.trim()),
+  ].filter(Boolean)
 );
 
 app.use(
@@ -44,8 +51,10 @@ app.use(
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.has(origin)) return callback(null, true);
-      return callback(null, true);
+      if (!origin || allowedOrigins.has(origin) || process.env.STRICT_CORS !== 'true') {
+        return callback(null, true);
+      }
+      return callback(new Error('Not allowed by CORS policy'));
     },
     credentials: true,
   })

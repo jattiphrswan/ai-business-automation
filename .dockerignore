@@ -1,0 +1,14 @@
+node_modules
+frontend/node_modules
+backend/node_modules
+frontend/dist
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+backend/src/data/*.db
+backend/src/data/*.db-wal
+backend/src/data/*.db-shm
+backend/src/data/tmp_*
+.DS_Store
