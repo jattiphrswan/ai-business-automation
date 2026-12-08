@@ -687,4 +687,119 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(noMatch.status, 200);
     assert.equal(noMatch.data.length, 0);
   });
+
+  it('verifies outbound mailer transport and scheduled SLA monitor background sweeps', async () => {
+    const empVerify = await api('/api/mailer/verify', 'POST', auth(sarahToken), {});
+    assert.equal(empVerify.status, 403);
+
+    const badEmail = await api('/api/mailer/verify', 'POST', auth(adminToken), { testEmail: 'not-an-email' });
+    assert.equal(badEmail.status, 400);
+
+    const verified = await api('/api/mailer/verify', 'POST', auth(adminToken), {
+      testEmail: 'qa@flowpilot.ai',
+    });
+    assert.equal(verified.status, 200);
+    assert.equal(verified.data.ok, true);
+    assert.equal(verified.data.provider, 'simulated');
+    assert.equal(verified.data.testDelivery.recipient, 'qa@flowpilot.ai');
+    assert.ok(verified.data.testDelivery.messageId.startsWith('sim_'));
+
+    const updatedRules = await api('/api/rules', 'PATCH', auth(managerToken), {
+      confidenceThreshold: 0.85,
+      autoApproveLowRisk: true,
+      slaHighPriorityHours: 2,
+      slaNormalPriorityHours: 24,
+      alwaysFlagCategories: ['billing'],
+      autoRouteByCategory: true,
+      autoSlaMonitorEnabled: true,
+      slaCheckIntervalMinutes: 3,
+      categoryRoutes: {
+        billing: 'Sarah Chen (Billing)',
+        support: 'Marcus Vance (Tech Ops)',
+        sales: 'Lead Supervisor',
+        account: 'Priya Patel (Support)',
+        general: '',
+      },
+    });
+    assert.equal(updatedRules.status, 200);
+    assert.equal(updatedRules.data.slaCheckIntervalMinutes, 3);
+
+    const breaches = await api('/api/sla/breaches', 'GET', auth(managerToken));
+    assert.equal(breaches.status, 200);
+    assert.equal(breaches.data.monitor.enabled, true);
+    assert.equal(breaches.data.monitor.intervalMinutes, 3);
+
+    // Verify fast background scheduled sweep runs automatically via SLA_SCAN_INTERVAL_MS
+    const schedPort = 4096;
+    const schedBase = `http://localhost:${schedPort}`;
+    const schedSeed = path.resolve(import.meta.dirname, '../src/data/tmp_sched_seed.json');
+    const schedDb = path.resolve(import.meta.dirname, '../src/data/tmp_sched_seed.db');
+    fs.writeFileSync(schedSeed, JSON.stringify({
+      inquiries: [{
+        id: 'overdue-sched-1',
+        name: 'Cron Watcher',
+        email: 'cron@test.io',
+        subject: 'Urgent overdue ticket',
+        message: 'Urgent production issue needing attention.',
+        channel: 'web_form',
+        contactId: 'c1',
+        classification: { category: 'support', priority: 'high', requiresApproval: true, confidence: 0.75, method: 'rules-engine' },
+        draft: 'Draft pending',
+        status: 'pending_approval',
+        slaTargetHours: 1,
+        slaDeadline: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
+        createdAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
+        updatedAt: new Date().toISOString(),
+      }],
+      contacts: [],
+      audit: [],
+    }));
+    const schedProc = spawn(process.execPath, ['src/server.js'], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: {
+        ...process.env,
+        PORT: String(schedPort),
+        DATA_FILE: './src/data/tmp_sched_seed.json',
+        DATABASE_URL: '',
+        SLA_SCAN_INTERVAL_MS: '120',
+      },
+      stdio: 'ignore',
+    });
+
+    try {
+      for (let i = 0; i < 30; i++) {
+        try {
+          const h = await fetch(`${schedBase}/api/health`);
+          if (h.ok) break;
+        } catch {
+          // waiting for boot
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const loginRes = await fetch(`${schedBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'admin@flowpilot.ai', password: 'Admin@123' }),
+      }).then((r) => r.json());
+
+      let autoScanFound = false;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const auditRes = await fetch(`${schedBase}/api/audit?type=sla_auto_scan`, {
+          headers: { Authorization: `Bearer ${loginRes.token}` },
+        }).then((r) => r.json());
+        if (Array.isArray(auditRes) && auditRes.length >= 1) {
+          autoScanFound = true;
+          break;
+        }
+      }
+      assert.equal(autoScanFound, true);
+    } finally {
+      schedProc.kill();
+      await new Promise((r) => setTimeout(r, 200));
+      for (const file of [schedSeed, schedDb, `${schedDb}-wal`, `${schedDb}-shm`]) {
+        if (fs.existsSync(file)) fs.unlinkSync(file);
+      }
+    }
+  });
 });

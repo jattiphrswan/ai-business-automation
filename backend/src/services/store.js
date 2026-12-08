@@ -19,6 +19,8 @@ export const DEFAULT_RULES = {
   slaNormalPriorityHours: 24,
   alwaysFlagCategories: ['billing'],
   autoRouteByCategory: true,
+  autoSlaMonitorEnabled: true,
+  slaCheckIntervalMinutes: 5,
   categoryRoutes: {
     billing: 'Sarah Chen (Billing)',
     support: 'Marcus Vance (Tech Ops)',

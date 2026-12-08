@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES, DEFAULT_ALERTS } from './services/store.js';
 import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
-import { sendCustomerEmail, getMailerStatus } from './services/mailer.js';
+import { sendCustomerEmail, getMailerStatus, verifyMailerConnection, sendTestEmail } from './services/mailer.js';
 import { sendAlertNotification } from './services/alerts.js';
 import {
   ROLE_DEFAULT_PERMISSIONS,
@@ -110,10 +110,16 @@ const rulesSchema = z.object({
   slaNormalPriorityHours: z.number().int().min(2).max(168),
   alwaysFlagCategories: z.array(z.enum(['billing', 'sales', 'support', 'account', 'general'])),
   autoRouteByCategory: z.boolean().default(true),
+  autoSlaMonitorEnabled: z.boolean().default(true),
+  slaCheckIntervalMinutes: z.number().int().min(1).max(60).default(5),
   categoryRoutes: z.record(
     z.enum(['billing', 'sales', 'support', 'account', 'general']),
     z.string().trim().max(80)
   ).default(DEFAULT_RULES.categoryRoutes),
+});
+
+const verifyMailerSchema = z.object({
+  testEmail: z.string().trim().email('Valid email address is required').optional(),
 });
 
 const bulkSchema = z.object({
@@ -707,8 +713,47 @@ app.patch('/api/rules', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
+  scheduleAutoSlaMonitor(store.rules);
   broadcastSync('settings_updated', { actor: user.name });
   res.json(store.rules);
+}));
+
+app.post('/api/mailer/verify', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageRules', res, 'Rule management permission is required to verify outbound email.')) {
+    return;
+  }
+
+  const parsed = verifyMailerSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid test email address', issues: parsed.error.flatten() });
+  }
+
+  try {
+    const check = await verifyMailerConnection();
+    let testDelivery = null;
+    if (parsed.data.testEmail) {
+      const sent = await sendTestEmail(parsed.data.testEmail, user.name);
+      testDelivery = {
+        recipient: parsed.data.testEmail,
+        provider: sent.provider,
+        messageId: sent.messageId,
+      };
+    }
+
+    logAudit(store, 'mailer_verified', 'mailer-config', {
+      provider: check.provider,
+      ...(testDelivery ? { testRecipient: testDelivery.recipient, messageId: testDelivery.messageId } : {}),
+      actor: user.name,
+      role: user.role,
+    });
+    await writeStore(store);
+    res.json({ ...check, ...(testDelivery ? { testDelivery } : {}) });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err?.message || 'Mailer verification failed.' });
+  }
 }));
 
 // Outbound Team Alerts (Slack / Discord / Custom Webhook)
@@ -839,14 +884,105 @@ function computeSlaSnapshot(store) {
   };
 }
 
+const SLA_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
+const slaAlertCooldown = new Map();
+let slaMonitorTimer = null;
+const slaMonitorState = {
+  lastRunAt: null,
+  lastBreachedCount: 0,
+  lastAlertedCount: 0,
+  running: false,
+};
+
+async function runAutoSlaMonitorSweep() {
+  if (slaMonitorState.running) return;
+  slaMonitorState.running = true;
+  try {
+    const store = await readStore();
+    const rules = store.rules || DEFAULT_RULES;
+    if (rules.autoSlaMonitorEnabled === false) return;
+
+    const nowMs = Date.now();
+    const snapshot = computeSlaSnapshot(store);
+    slaMonitorState.lastRunAt = snapshot.checkedAt;
+    slaMonitorState.lastBreachedCount = snapshot.breachedCount;
+
+    const newlyBreached = snapshot.breachedInquiries.filter(
+      (b) => nowMs - (slaAlertCooldown.get(b.id) || 0) >= SLA_ALERT_COOLDOWN_MS
+    );
+
+    if (newlyBreached.length > 0) {
+      for (const b of newlyBreached) {
+        slaAlertCooldown.set(b.id, nowMs);
+      }
+      slaMonitorState.lastAlertedCount = newlyBreached.length;
+
+      const alerts = store.alerts || DEFAULT_ALERTS;
+      let alertDispatched = false;
+      if (alerts.enabled && alerts.webhookUrl) {
+        const top = newlyBreached[0];
+        const result = await sendAlertNotification(alerts, 'sla_breach_alert', {
+          message: `Scheduled SLA Monitor: ${newlyBreached.length} newly breached ticket(s) (${snapshot.atRiskCount} at risk). Oldest: "${top.subject}" (${top.overdueHours}h overdue, owner: ${top.assignee}).`,
+          breachedCount: newlyBreached.length,
+          atRiskCount: snapshot.atRiskCount,
+        });
+        alertDispatched = Boolean(result.sent);
+      }
+
+      logAudit(store, 'sla_auto_scan', 'sla-monitor', {
+        breachedCount: snapshot.breachedCount,
+        newlyAlertedCount: newlyBreached.length,
+        atRiskCount: snapshot.atRiskCount,
+        alertDispatched,
+        actor: 'Scheduled SLA Monitor',
+        role: 'system',
+      });
+      await writeStore(store);
+      broadcastSync('settings_updated', { actor: 'sla-monitor' });
+    }
+  } catch (err) {
+    console.warn('Scheduled SLA Monitor sweep failed:', err?.message || err);
+  } finally {
+    slaMonitorState.running = false;
+  }
+}
+
+function scheduleAutoSlaMonitor(rules = DEFAULT_RULES) {
+  if (slaMonitorTimer) {
+    clearInterval(slaMonitorTimer);
+    slaMonitorTimer = null;
+  }
+  if (rules.autoSlaMonitorEnabled === false) return;
+
+  const envMs = Number(process.env.SLA_SCAN_INTERVAL_MS);
+  const intervalMs = Number.isFinite(envMs) && envMs > 0
+    ? envMs
+    : Math.max(1, Math.min(60, Number(rules.slaCheckIntervalMinutes || 5))) * 60 * 1000;
+
+  slaMonitorTimer = setInterval(() => {
+    void runAutoSlaMonitorSweep();
+  }, intervalMs);
+  slaMonitorTimer.unref?.();
+}
+
 app.get('/api/sla/breaches', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
   const { store, user } = auth;
+  const rules = store.rules || DEFAULT_RULES;
   const scopedStore = hasPermission(user, 'viewAllTickets')
     ? store
     : { ...store, inquiries: store.inquiries.filter((item) => canAccessInquiry(user, item)) };
-  res.json(computeSlaSnapshot(scopedStore));
+  res.json({
+    ...computeSlaSnapshot(scopedStore),
+    monitor: {
+      enabled: rules.autoSlaMonitorEnabled !== false,
+      intervalMinutes: rules.slaCheckIntervalMinutes || 5,
+      lastRunAt: slaMonitorState.lastRunAt,
+      lastBreachedCount: slaMonitorState.lastBreachedCount,
+      lastAlertedCount: slaMonitorState.lastAlertedCount,
+    },
+  });
 }));
 
 app.post('/api/sla/scan', wrap(async (req, res) => {
@@ -1667,7 +1803,9 @@ app.use((err, _req, res, _next) => {
 });
 
 initStore()
-  .then(() => {
+  .then(async () => {
+    const initialStore = await readStore();
+    scheduleAutoSlaMonitor(initialStore.rules || DEFAULT_RULES);
     app.listen(port, () => {
       console.log(`FlowPilot API active at http://localhost:${port}`);
     });

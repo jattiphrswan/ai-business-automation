@@ -183,6 +183,8 @@ interface RulesConfig {
   slaNormalPriorityHours: number;
   alwaysFlagCategories: string[];
   autoRouteByCategory: boolean;
+  autoSlaMonitorEnabled: boolean;
+  slaCheckIntervalMinutes: number;
   categoryRoutes: Record<string, string>;
 }
 
@@ -232,6 +234,8 @@ const DEFAULT_RULES: RulesConfig = {
   slaNormalPriorityHours: 24,
   alwaysFlagCategories: ['billing'],
   autoRouteByCategory: true,
+  autoSlaMonitorEnabled: true,
+  slaCheckIntervalMinutes: 5,
   categoryRoutes: {
     billing: 'Sarah Chen (Billing)',
     support: 'Marcus Vance (Tech Ops)',
@@ -327,6 +331,13 @@ interface SlaSnapshot {
   atRiskCount: number;
   breachedInquiries: SlaBreachItem[];
   checkedAt?: string;
+  monitor?: {
+    enabled: boolean;
+    intervalMinutes: number;
+    lastRunAt: string | null;
+    lastBreachedCount: number;
+    lastAlertedCount: number;
+  };
 }
 
 const DEFAULT_TEMPLATES: ResponseTemplate[] = [
@@ -458,10 +469,18 @@ function App() {
   const [rejectReason, setRejectReason] = useState('');
   const [rejecting, setRejecting] = useState(false);
   const [storageEngine, setStorageEngine] = useState<string>('sqlite');
-  const [mailerInfo, setMailerInfo] = useState<{ provider: string; configured: boolean }>({
+  const [mailerInfo, setMailerInfo] = useState<{ provider: string; configured: boolean; from?: string }>({
     provider: 'simulated',
     configured: false,
   });
+  const [testEmailTarget, setTestEmailTarget] = useState('');
+  const [verifyingMailer, setVerifyingMailer] = useState(false);
+  const [mailerCheckResult, setMailerCheckResult] = useState<{
+    ok: boolean;
+    provider?: string;
+    details?: string;
+    testDelivery?: { recipient: string; provider: string; messageId: string };
+  } | null>(null);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -1200,6 +1219,41 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setTestingAlert(false);
+    }
+  }
+
+  async function handleVerifyMailer(sendTest = false) {
+    if (!hasPerm('manageRules')) {
+      setFeedback({ text: 'Rule management permission is required to verify outbound email.', type: 'error' });
+      return;
+    }
+    if (sendTest && !testEmailTarget.trim()) {
+      setFeedback({ text: 'Enter a recipient email address to send a test email.', type: 'error' });
+      return;
+    }
+    setVerifyingMailer(true);
+    setMailerCheckResult(null);
+    try {
+      const res = await fetch(`${API}/api/mailer/verify`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(sendTest ? { testEmail: testEmailTarget.trim() } : {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Mailer verification failed.');
+      setMailerCheckResult(data);
+      setFeedback({
+        text: data.testDelivery
+          ? `Test email dispatched via ${String(data.testDelivery.provider).toUpperCase()} (${data.testDelivery.messageId}).`
+          : data.details || 'Outbound mailer verified cleanly.',
+        type: 'success',
+      });
+      await fetchData();
+    } catch (err) {
+      setMailerCheckResult({ ok: false, details: (err as Error).message });
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setVerifyingMailer(false);
     }
   }
 
@@ -2491,6 +2545,18 @@ function App() {
                   <p>
                     {slaSnapshot.breachedCount} overdue · {slaSnapshot.atRiskCount} nearing deadline
                     {slaSnapshot.checkedAt ? ` · Last scanned ${new Date(slaSnapshot.checkedAt).toLocaleTimeString()}` : ''}
+                    {slaSnapshot.monitor && (
+                      <>
+                        {' · '}
+                        {slaSnapshot.monitor.enabled
+                          ? `Auto-monitor every ${slaSnapshot.monitor.intervalMinutes}m${
+                              slaSnapshot.monitor.lastRunAt
+                                ? ` (last auto-run ${new Date(slaSnapshot.monitor.lastRunAt).toLocaleTimeString()})`
+                                : ''
+                            }`
+                          : 'Auto-monitor paused'}
+                      </>
+                    )}
                   </p>
                 </div>
                 <button
@@ -2780,6 +2846,35 @@ function App() {
                     />
                   </div>
                 </div>
+
+                <div className="sla-inputs" style={{ marginTop: 12 }}>
+                  <label className="rule-toggle" style={{ marginTop: 0 }}>
+                    <input
+                      type="checkbox"
+                      disabled={!hasPerm('manageRules')}
+                      checked={rulesDraft.autoSlaMonitorEnabled !== false}
+                      onChange={(e) => setRulesDraft({ ...rulesDraft, autoSlaMonitorEnabled: e.target.checked })}
+                    />
+                    <span>Enable scheduled background SLA monitor</span>
+                  </label>
+                  <div className="form-group">
+                    <label htmlFor="sla-interval">Auto-Scan Interval (minutes)</label>
+                    <input
+                      id="sla-interval"
+                      type="number"
+                      min={1}
+                      max={60}
+                      disabled={!hasPerm('manageRules') || rulesDraft.autoSlaMonitorEnabled === false}
+                      value={rulesDraft.slaCheckIntervalMinutes || 5}
+                      onChange={(e) =>
+                        setRulesDraft({
+                          ...rulesDraft,
+                          slaCheckIntervalMinutes: Math.max(1, Math.min(60, Number(e.target.value) || 5)),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="rule-card full-span">
@@ -2957,6 +3052,70 @@ function App() {
                     <span>Email Dispatches</span>
                   </label>
                 </div>
+              </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
+                  <div className="draft-title">
+                    <MailCheck size={15} />
+                    <h3>Outbound Email Transport &amp; Live SMTP Verification</h3>
+                  </div>
+                  <span className={`http-badge ${mailerInfo.configured ? 'ok' : ''}`}>
+                    {mailerInfo.configured ? `LIVE ${mailerInfo.provider.toUpperCase()}` : 'SIMULATED MODE'}
+                  </span>
+                </div>
+                <p className="rule-desc">
+                  Sender identity: <code>{mailerInfo.from || 'FlowPilot Support <support@flowpilot.ai>'}</code>. Verify live SMTP / Resend transport or dispatch a verification email.
+                </p>
+
+                <div className="sla-inputs">
+                  <div className="form-group">
+                    <label htmlFor="verify-email-to">Test Recipient Email (optional)</label>
+                    <input
+                      id="verify-email-to"
+                      type="email"
+                      disabled={!hasPerm('manageRules')}
+                      placeholder="you@company.com"
+                      value={testEmailTarget}
+                      onChange={(e) => setTestEmailTarget(e.target.value)}
+                    />
+                  </div>
+                  <div className="rules-actions" style={{ alignSelf: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={verifyingMailer || !hasPerm('manageRules')}
+                      onClick={() => void handleVerifyMailer(false)}
+                    >
+                      <ShieldCheck size={13} />
+                      <span>{verifyingMailer ? 'Checking...' : 'Verify Transport'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary rules-save-btn"
+                      disabled={verifyingMailer || !hasPerm('manageRules') || !testEmailTarget.trim()}
+                      onClick={() => void handleVerifyMailer(true)}
+                    >
+                      <Send size={13} />
+                      <span>Send Test Email</span>
+                    </button>
+                  </div>
+                </div>
+
+                {mailerCheckResult && (
+                  <div
+                    className={`alert-banner ${mailerCheckResult.ok ? 'success' : 'error'}`}
+                    style={{ marginTop: 12, marginBottom: 0 }}
+                  >
+                    {mailerCheckResult.ok ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
+                    <span>
+                      {mailerCheckResult.details}
+                      {mailerCheckResult.testDelivery
+                        ? ` · Delivered to ${mailerCheckResult.testDelivery.recipient} (${mailerCheckResult.testDelivery.messageId})`
+                        : ''}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="rule-card full-span">
