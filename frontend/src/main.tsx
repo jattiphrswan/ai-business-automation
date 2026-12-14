@@ -63,6 +63,7 @@ import {
   computeSlaBadge,
   filterInquiriesList,
   computeAnalyticsSummary,
+  computeAgentLeaderboard,
 } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
@@ -97,6 +98,7 @@ interface AuthUser {
   title: string;
   active: boolean;
   permissions: Record<PermissionKey, boolean>;
+  activeSessions?: number;
   createdAt?: string;
   lastLoginAt?: string;
 }
@@ -538,6 +540,7 @@ function App() {
   const [managedUsers, setManagedUsers] = useState<AuthUser[]>([]);
   const [creatingUser, setCreatingUser] = useState(false);
   const [savingUserId, setSavingUserId] = useState<string | null>(null);
+  const [rebalancingWorkload, setRebalancingWorkload] = useState(false);
   const [newUserForm, setNewUserForm] = useState<{
     name: string;
     email: string;
@@ -804,7 +807,12 @@ function App() {
       }
 
       syncTimerRef.current = window.setTimeout(() => {
-        if (reason === 'permissions_updated' || reason === 'user_deactivated' || reason === 'user_password_reset') {
+        if (
+          reason === 'permissions_updated' ||
+          reason === 'user_deactivated' ||
+          reason === 'user_password_reset' ||
+          reason === 'user_sessions_revoked'
+        ) {
           void (async () => {
             const res = await fetch(`${API}/api/auth/me`, { headers: authHeaders(authToken) });
             if (!res.ok) {
@@ -936,6 +944,53 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingUserId(null);
+    }
+  }
+
+  async function handleRevokeUserSessions(userId: string, userName: string) {
+    if (!hasPerm('manageUsers')) return;
+    setSavingUserId(userId);
+    try {
+      const res = await fetch(`${API}/api/users/${userId}/revoke-sessions`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not revoke active sessions.');
+      setManagedUsers((prev) => prev.map((u) => (u.id === userId ? data : u)));
+      setFeedback({
+        text: `Signed out ${data.revokedCount ?? 0} active session(s) for ${userName}.`,
+        type: 'success',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingUserId(null);
+    }
+  }
+
+  async function handleRebalanceUnassigned() {
+    if (!hasPerm('assignTickets') || !hasPerm('viewAllTickets')) return;
+    setRebalancingWorkload(true);
+    try {
+      const res = await fetch(`${API}/api/inquiries/rebalance`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not auto-balance unassigned tickets.');
+      setFeedback({
+        text:
+          data.assignedCount > 0
+            ? `Balanced ${data.assignedCount} unassigned ticket(s) across active staff.`
+            : 'No unassigned open tickets needed balancing.',
+        type: 'success',
+      });
+      await fetchData(true);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRebalancingWorkload(false);
     }
   }
 
@@ -1983,6 +2038,10 @@ function App() {
 
   // Analytics Computation
   const analyticsData = useMemo(() => computeAnalyticsSummary(inquiries, rules), [inquiries, rules]);
+  const agentLeaderboard = useMemo(
+    () => computeAgentLeaderboard(inquiries, rules, teamMembers.map((m) => m.name)),
+    [inquiries, rules, teamMembers]
+  );
 
   // Channel Icon helper
   function renderChannelBadge(channel?: ChannelType) {
@@ -3129,6 +3188,75 @@ function App() {
                   ))}
                 </div>
               )}
+            </div>
+
+            <div className="card full-width" style={{ marginTop: 20 }}>
+              <div className="card-header space-between">
+                <div>
+                  <h2>Team Workload &amp; Agent Performance</h2>
+                  <p>
+                    {agentLeaderboard.unassignedOpen} unassigned open ticket(s) across {agentLeaderboard.agents.length} team operator(s).
+                  </p>
+                </div>
+                {hasPerm('assignTickets') && hasPerm('viewAllTickets') && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={rebalancingWorkload || agentLeaderboard.unassignedOpen === 0}
+                    onClick={() => void handleRebalanceUnassigned()}
+                  >
+                    <Zap size={14} />
+                    <span>
+                      {rebalancingWorkload
+                        ? 'Balancing...'
+                        : `Auto-Balance Unassigned (${agentLeaderboard.unassignedOpen})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              <div className="leaderboard-table-wrap">
+                <table className="leaderboard-table">
+                  <thead>
+                    <tr>
+                      <th>Operator</th>
+                      <th>Active Queue</th>
+                      <th>Dispatched</th>
+                      <th>SLA Breaches</th>
+                      <th>Avg CSAT</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {agentLeaderboard.agents.map((row) => (
+                      <tr key={row.name}>
+                        <td><strong>{row.name}</strong></td>
+                        <td>{row.activeCount}</td>
+                        <td>{row.sentCount}</td>
+                        <td>
+                          <span className={`sla-pill ${row.breachedCount > 0 ? 'breached' : 'met'}`}>
+                            {row.breachedCount}
+                          </span>
+                        </td>
+                        <td>{row.avgCsat != null ? `${row.avgCsat}/5 (${row.csatCount})` : '—'}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              setSelectedOwner(row.name);
+                              setSelectedContactEmail(null);
+                              setActiveTab('inquiries');
+                            }}
+                          >
+                            View Queue →
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         ) : activeTab === 'audit' ? (
@@ -4293,7 +4421,7 @@ function App() {
                           {isSelf && <span className="tag category">You</span>}
                         </div>
                         <span className="user-access-sub">
-                          {u.email} · {u.title}
+                          {u.email} · {u.title} · {u.activeSessions ?? 0} active session(s)
                         </span>
                       </div>
 
@@ -4337,6 +4465,17 @@ function App() {
                         >
                           <KeyRound size={12} />
                           <span>Reset Password</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          disabled={isSelf || isSavingThis || !(u.activeSessions && u.activeSessions > 0)}
+                          onClick={() => void handleRevokeUserSessions(u.id, u.name)}
+                          title="Sign out all active sessions for this user immediately"
+                        >
+                          <Lock size={12} />
+                          <span>Revoke Sessions</span>
                         </button>
 
                         <button

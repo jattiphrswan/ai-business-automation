@@ -217,7 +217,10 @@ const LOGIN_WINDOW_MS = Math.max(1000, Number(process.env.LOGIN_WINDOW_MS || 15 
 const loginFailures = new Map();
 
 function getLoginAttemptKey(req, email = '') {
-  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  let ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  if (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1') {
+    ip = 'loopback';
+  }
   return `${ip}:${String(email).toLowerCase().trim()}`;
 }
 
@@ -419,11 +422,23 @@ app.get('/api/team', wrap(async (req, res) => {
 }));
 
 // Admin Team & Permission Management
+function countActiveUserSessions(store, userId) {
+  const nowMs = Date.now();
+  return (store.sessions || []).filter((s) => s.userId === userId && !isSessionExpired(s, nowMs)).length;
+}
+
+function formatManagedUser(store, u) {
+  return {
+    ...sanitizeUser(u),
+    activeSessions: countActiveUserSessions(store, u.id),
+  };
+}
+
 app.get('/api/users', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
   if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to view team accounts.')) return;
-  res.json((auth.store.users || []).map(sanitizeUser));
+  res.json((auth.store.users || []).map((u) => formatManagedUser(auth.store, u)));
 }));
 
 app.post('/api/users', wrap(async (req, res) => {
@@ -463,7 +478,7 @@ app.post('/api/users', wrap(async (req, res) => {
   });
   await writeStore(store);
   broadcastSync('user_created', { targetUserId: newUser.id, actor: user.name });
-  res.status(201).json(sanitizeUser(newUser));
+  res.status(201).json(formatManagedUser(store, newUser));
 }));
 
 app.patch('/api/users/:id/permissions', wrap(async (req, res) => {
@@ -514,7 +529,35 @@ app.patch('/api/users/:id/permissions', wrap(async (req, res) => {
     actor: user.name,
   });
   if (!target.active) disconnectUserStreams(target.id);
-  res.json(sanitizeUser(target));
+  res.json(formatManagedUser(store, target));
+}));
+
+app.post('/api/users/:id/revoke-sessions', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to revoke active sessions.')) return;
+
+  const { store, user } = auth;
+  const target = (store.users || []).find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'Staff user not found' });
+  if (target.id === user.id) {
+    return res.status(400).json({ error: 'Use Sign Out to end your own active session.' });
+  }
+
+  const beforeCount = (store.sessions || []).length;
+  store.sessions = (store.sessions || []).filter((s) => s.userId !== target.id);
+  const revokedCount = beforeCount - store.sessions.length;
+
+  logAudit(store, 'user_sessions_revoked', target.id, {
+    targetEmail: target.email,
+    revokedCount,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('user_sessions_revoked', { targetUserId: target.id, actor: user.name });
+  disconnectUserStreams(target.id);
+  res.json({ ...formatManagedUser(store, target), revokedCount });
 }));
 
 app.post('/api/users/:id/reset-password', wrap(async (req, res) => {
@@ -2095,6 +2138,73 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     processedCount: updatedIds.length,
     skippedCount: ids.length - updatedIds.length,
     updatedIds,
+  });
+}));
+
+// Least-Loaded Auto-Rebalance for Unassigned Open Inquiries
+app.post('/api/inquiries/rebalance', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+
+  if (denyIfMissingPerm(user, 'assignTickets', res, 'Ticket assignment permission is required.')) return;
+  if (denyIfMissingPerm(user, 'viewAllTickets', res, 'Rebalancing unassigned tickets requires workspace-wide ticket access.')) {
+    return;
+  }
+
+  let operators = (store.users || []).filter((u) => u.active && (u.role === 'employee' || u.role === 'manager'));
+  if (operators.length === 0) {
+    operators = (store.users || []).filter((u) => u.active && u.role !== 'auditor');
+  }
+  if (operators.length === 0) {
+    return res.status(400).json({ error: 'No active support operators available for assignment.' });
+  }
+
+  const openLoads = new Map();
+  for (const op of operators) openLoads.set(op.name, 0);
+  for (const item of store.inquiries) {
+    if (item.archivedAt || item.status === 'sent' || item.status === 'rejected') continue;
+    if (item.assignee && openLoads.has(item.assignee)) {
+      openLoads.set(item.assignee, openLoads.get(item.assignee) + 1);
+    }
+  }
+
+  const unassignedOpen = store.inquiries.filter(
+    (item) => !item.archivedAt && !item.assignee && item.status !== 'sent' && item.status !== 'rejected'
+  );
+  const now = new Date().toISOString();
+  const assignments = [];
+
+  for (const inquiry of unassignedOpen) {
+    let bestOp = operators[0];
+    let minLoad = openLoads.get(bestOp.name) ?? 0;
+    for (const op of operators.slice(1)) {
+      const load = openLoads.get(op.name) ?? 0;
+      if (load < minLoad) {
+        bestOp = op;
+        minLoad = load;
+      }
+    }
+    inquiry.assignee = bestOp.name;
+    inquiry.updatedAt = now;
+    openLoads.set(bestOp.name, minLoad + 1);
+    assignments.push({ id: inquiry.id, assignee: bestOp.name });
+  }
+
+  if (assignments.length > 0) {
+    logAudit(store, 'bulk_rebalanced', 'workload-balancer', {
+      count: assignments.length,
+      assignments,
+      actor: user.name,
+      role: user.role,
+    });
+    await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
+  }
+
+  res.json({
+    assignedCount: assignments.length,
+    assignments,
   });
 }));
 

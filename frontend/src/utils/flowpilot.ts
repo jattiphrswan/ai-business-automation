@@ -237,3 +237,72 @@ export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRul
     })),
   };
 }
+
+export interface AgentPerformanceRow {
+  name: string;
+  activeCount: number;
+  sentCount: number;
+  breachedCount: number;
+  csatCount: number;
+  avgCsat: number | null;
+  totalHandled: number;
+}
+
+export function computeAgentLeaderboard(
+  inquiries: FlowInquiry[],
+  rules: FlowRules,
+  teamNames: string[] = [],
+  nowMs = Date.now(),
+): { unassignedOpen: number; agents: AgentPerformanceRow[] } {
+  const byAgent = new Map<
+    string,
+    { activeCount: number; sentCount: number; breachedCount: number; csatCount: number; csatSum: number; totalHandled: number }
+  >();
+
+  const ensureAgent = (name: string) => {
+    if (!byAgent.has(name)) {
+      byAgent.set(name, { activeCount: 0, sentCount: 0, breachedCount: 0, csatCount: 0, csatSum: 0, totalHandled: 0 });
+    }
+    return byAgent.get(name)!;
+  };
+
+  for (const name of teamNames) {
+    if (name.trim()) ensureAgent(name.trim());
+  }
+
+  let unassignedOpen = 0;
+
+  for (const item of inquiries) {
+    const isOpen = !item.archivedAt && item.status !== 'sent' && item.status !== 'rejected';
+    if (!item.assignee) {
+      if (isOpen) unassignedOpen++;
+      continue;
+    }
+
+    const row = ensureAgent(item.assignee);
+    row.totalHandled++;
+    if (isOpen) row.activeCount++;
+    if (item.status === 'sent') row.sentCount++;
+    if (!item.archivedAt && computeSlaBadge(item, rules, nowMs).state === 'breached') {
+      row.breachedCount++;
+    }
+    if (typeof item.csat?.rating === 'number' && item.csat.rating >= 1 && item.csat.rating <= 5) {
+      row.csatCount++;
+      row.csatSum += item.csat.rating;
+    }
+  }
+
+  const agents: AgentPerformanceRow[] = Array.from(byAgent.entries())
+    .map(([name, m]) => ({
+      name,
+      activeCount: m.activeCount,
+      sentCount: m.sentCount,
+      breachedCount: m.breachedCount,
+      csatCount: m.csatCount,
+      avgCsat: m.csatCount > 0 ? Number((m.csatSum / m.csatCount).toFixed(2)) : null,
+      totalHandled: m.totalHandled,
+    }))
+    .sort((a, b) => b.activeCount - a.activeCount || b.sentCount - a.sentCount || a.name.localeCompare(b.name));
+
+  return { unassignedOpen, agents };
+}

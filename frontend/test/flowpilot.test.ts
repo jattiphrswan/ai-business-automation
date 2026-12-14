@@ -6,6 +6,7 @@ import {
   computeSlaBadge,
   filterInquiriesList,
   computeAnalyticsSummary,
+  computeAgentLeaderboard,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -147,5 +148,25 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(summary.csatDistribution.find((d) => d.stars === 4)?.count, 1);
     assert.equal(summary.csatDistribution.find((d) => d.stars === 2)?.count, 1);
     assert.equal(summary.csatDistribution.find((d) => d.stars === 1)?.count, 0);
+  });
+
+  it('computes per-agent workload, breaches, CSAT, and unassigned open count', () => {
+    const withCsat: FlowInquiry[] = [
+      { ...sampleInquiries[0], csat: { rating: 5, ratedAt: '2026-12-08T12:00:00.000Z' } },
+      sampleInquiries[1],
+      { ...sampleInquiries[2], csat: { rating: 4, ratedAt: '2026-12-08T12:05:00.000Z' } },
+    ];
+    const lb = computeAgentLeaderboard(withCsat, rules, ['Sarah Chen (Billing)', 'Priya Patel (Support)'], baseNow);
+    assert.equal(lb.unassignedOpen, 1);
+    const sarah = lb.agents.find((a) => a.name === 'Sarah Chen (Billing)')!;
+    assert.equal(sarah.activeCount, 1);
+    assert.equal(sarah.breachedCount, 1);
+    assert.equal(sarah.avgCsat, 5);
+    const marcus = lb.agents.find((a) => a.name === 'Marcus Vance (Tech Ops)')!;
+    assert.equal(marcus.activeCount, 0);
+    assert.equal(marcus.sentCount, 1);
+    assert.equal(marcus.avgCsat, 4);
+    const priya = lb.agents.find((a) => a.name === 'Priya Patel (Support)')!;
+    assert.equal(priya.totalHandled, 0);
   });
 });

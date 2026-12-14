@@ -1037,4 +1037,63 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.match(auditCsvText, /ticket_rated/);
     assert.match(auditCsvText, /export_downloaded/);
   });
+
+  it('reports active session counts, revokes target user sessions cleanly, and auto-balances unassigned tickets', async () => {
+    // Log in a dedicated Sarah session to test Admin remote session revocation
+    const tempSarahToken = await loginAs('sarah@flowpilot.ai', 'Staff@123');
+    const beforeUsers = await api('/api/users', 'GET', auth(adminToken));
+    assert.equal(beforeUsers.status, 200);
+    const adminRec = beforeUsers.data.find((u) => u.email === 'admin@flowpilot.ai');
+    const sarahRec = beforeUsers.data.find((u) => u.email === 'sarah@flowpilot.ai');
+    assert.ok(sarahRec.activeSessions >= 1);
+
+    // Self-revocation via admin endpoint must be blocked
+    const selfRevoke = await api(`/api/users/${adminRec.id}/revoke-sessions`, 'POST', auth(adminToken));
+    assert.equal(selfRevoke.status, 400);
+
+    // Admin revokes Sarah's active sessions
+    const revoked = await api(`/api/users/${sarahRec.id}/revoke-sessions`, 'POST', auth(adminToken));
+    assert.equal(revoked.status, 200);
+    assert.ok(revoked.data.revokedCount >= 1);
+    assert.equal(revoked.data.activeSessions, 0);
+
+    const revokedCheck = await api('/api/auth/me', 'GET', auth(tempSarahToken));
+    assert.equal(revokedCheck.status, 401);
+
+    // Re-login Sarah so shared token stays valid if needed
+    sarahToken = await loginAs('sarah@flowpilot.ai', 'Staff@123');
+
+    // Employee without viewAllTickets cannot trigger global rebalance
+    const sarahRebalance = await api('/api/inquiries/rebalance', 'POST', auth(sarahToken));
+    assert.equal(sarahRebalance.status, 403);
+
+    // Create two tickets and ensure both are unassigned before least-loaded balancing
+    const t1 = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Balance Client A',
+      email: 'balance-a@example.com',
+      subject: 'General inquiry A',
+      message: 'General question about team seats.',
+    });
+    const t2 = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Balance Client B',
+      email: 'balance-b@example.com',
+      subject: 'General inquiry B',
+      message: 'General question about annual invoicing.',
+    });
+    const clearAssign = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
+      ids: [t1.data.id, t2.data.id],
+      action: 'assign',
+      assignee: '',
+    });
+    assert.equal(clearAssign.status, 200);
+
+    const balanced = await api('/api/inquiries/rebalance', 'POST', auth(managerToken));
+    assert.equal(balanced.status, 200);
+    assert.ok(balanced.data.assignedCount >= 2);
+    assert.ok(balanced.data.assignments.every((a) => Boolean(a.assignee)));
+
+    const audit = await api('/api/audit?type=bulk_rebalanced', 'GET', auth(auditorToken));
+    assert.equal(audit.status, 200);
+    assert.ok(audit.data.length >= 1);
+  });
 });
