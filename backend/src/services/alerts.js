@@ -10,6 +10,7 @@ export function formatAlertPayload(provider, eventType, details) {
     high_priority_inquiry: '🚨 High-Priority Customer Inquiry',
     response_dispatched: '✉️ Customer Response Dispatched',
     sla_breach_alert: '⏰ FlowPilot SLA Breach Alert',
+    low_csat_alert: '⭐ Low Customer Satisfaction Rating',
     test_alert: '🔔 FlowPilot Test Alert',
   };
 

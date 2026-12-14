@@ -35,6 +35,11 @@ export interface FlowInquiry {
   archivedAt?: string;
   slaTargetHours?: number;
   slaDeadline?: string;
+  csat?: {
+    rating: number;
+    comment?: string;
+    ratedAt: string;
+  };
   createdAt: string;
   classification: {
     category: string;
@@ -159,16 +164,24 @@ export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRul
       rejectionCount: 0,
       avgConfidence: 0,
       slaBreachedCount: 0,
+      csatCount: 0,
+      avgCsat: null as number | null,
+      positiveCsatPct: null as number | null,
+      csatDistribution: [5, 4, 3, 2, 1].map((stars) => ({ stars, count: 0, pct: 0 })),
       channels: [] as { name: string; count: number; pct: number }[],
     };
   }
 
   const categoriesCount: Record<string, number> = {};
   const channelCount: Record<string, number> = {};
+  const csatCounts: Record<number, number> = { 5: 0, 4: 0, 3: 0, 2: 0, 1: 0 };
   let highPriorityCount = 0;
   let escalationCount = 0;
   let confidenceSum = 0;
   let slaBreachedCount = 0;
+  let csatCount = 0;
+  let csatSum = 0;
+  let csatPositive = 0;
 
   for (const item of inquiries) {
     const cat = item.classification.category.toLowerCase();
@@ -180,6 +193,12 @@ export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRul
     if (item.classification.requiresApproval) escalationCount++;
     if (computeSlaBadge(item, rules, nowMs).state === 'breached') slaBreachedCount++;
     confidenceSum += item.classification.confidence || 0.75;
+    if (typeof item.csat?.rating === 'number' && item.csat.rating >= 1 && item.csat.rating <= 5) {
+      csatCount++;
+      csatSum += item.csat.rating;
+      if (item.csat.rating >= 4) csatPositive++;
+      csatCounts[item.csat.rating] = (csatCounts[item.csat.rating] || 0) + 1;
+    }
   }
 
   const categories = Object.entries(categoriesCount).map(([name, count]) => ({
@@ -208,5 +227,13 @@ export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRul
     rejectedCount,
     avgConfidence: Math.round((confidenceSum / total) * 100),
     slaBreachedCount,
+    csatCount,
+    avgCsat: csatCount ? Number((csatSum / csatCount).toFixed(2)) : null,
+    positiveCsatPct: csatCount ? Math.round((csatPositive / csatCount) * 100) : null,
+    csatDistribution: [5, 4, 3, 2, 1].map((stars) => ({
+      stars,
+      count: csatCounts[stars] || 0,
+      pct: csatCount ? Math.round(((csatCounts[stars] || 0) / csatCount) * 100) : 0,
+    })),
   };
 }

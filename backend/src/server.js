@@ -175,6 +175,13 @@ const publicPortalReplySchema = z.object({
   message: z.string().trim().min(2, 'Reply message must be at least 2 characters').max(5000),
 });
 
+const publicPortalRateSchema = z.object({
+  email: z.string().trim().email('Valid email address is required'),
+  ref: z.string().trim().min(4, 'Ticket reference is required').max(64),
+  rating: z.number().int().min(1, 'Rating must be between 1 and 5').max(5, 'Rating must be between 1 and 5'),
+  comment: z.string().trim().max(1000).optional().default(''),
+});
+
 const loginSchema = z.object({
   email: z.string().trim().email('Valid email is required'),
   password: z.string().min(1, 'Password is required'),
@@ -596,6 +603,7 @@ function sanitizePublicTicket(inquiry) {
     body: msg.body,
     at: msg.at,
   }));
+  const canRate = inquiry.status === 'sent' || thread.some((msg) => msg.sender === 'agent');
   return {
     id: inquiry.id,
     refId: inquiry.id.slice(0, 8),
@@ -604,10 +612,50 @@ function sanitizePublicTicket(inquiry) {
     category: inquiry.classification?.category || 'general',
     status: inquiry.status,
     slaTargetHours: inquiry.slaTargetHours,
+    canRate,
+    ...(inquiry.csat ? { csat: inquiry.csat } : {}),
     createdAt: inquiry.createdAt,
     updatedAt: inquiry.updatedAt,
     thread,
   };
+}
+
+function csvEscapeCell(value) {
+  let str = String(value ?? '').replace(/\r?\n/g, ' ');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildCsvDocument(headers, rows) {
+  const lines = [headers.map(csvEscapeCell).join(',')];
+  for (const row of rows) {
+    lines.push(row.map(csvEscapeCell).join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+function filterAuditEntries(entries, query = {}) {
+  const typeFilter = typeof query.type === 'string' ? query.type.trim().toLowerCase() : '';
+  const roleFilter = typeof query.role === 'string' ? query.role.trim().toLowerCase() : '';
+  const q = typeof query.q === 'string' ? query.q.trim().toLowerCase() : '';
+
+  return (entries || []).filter((entry) => {
+    if (typeFilter && typeFilter !== 'all' && !entry.type.toLowerCase().includes(typeFilter)) return false;
+    if (roleFilter && roleFilter !== 'all') {
+      const entryRole = String(entry.detail?.role || '').toLowerCase();
+      if (entryRole !== roleFilter) return false;
+    }
+    if (q) {
+      const haystack = `${entry.type} ${entry.entityId} ${JSON.stringify(entry.detail || {})}`.toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 function findTicketForPortal(store, email, ref) {
@@ -671,6 +719,50 @@ app.post('/api/public/tickets/reply', wrap(async (req, res) => {
   res.status(201).json(sanitizePublicTicket(inquiry));
 }));
 
+app.post('/api/public/tickets/rate', wrap(async (req, res) => {
+  const parsed = publicPortalRateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid rating submission', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const inquiry = findTicketForPortal(store, parsed.data.email, parsed.data.ref);
+  if (!inquiry) {
+    return res.status(404).json({ error: 'No ticket found matching that email and reference ID.' });
+  }
+
+  const hasAgentReply = inquiry.status === 'sent' || ensureInquiryThread(inquiry).some((msg) => msg.sender === 'agent');
+  if (!hasAgentReply) {
+    return res.status(400).json({ error: 'Feedback is available once our team has responded to your ticket.' });
+  }
+
+  const ratedAt = new Date().toISOString();
+  inquiry.csat = {
+    rating: parsed.data.rating,
+    comment: parsed.data.comment || '',
+    ratedAt,
+  };
+  inquiry.updatedAt = ratedAt;
+
+  logAudit(store, 'ticket_rated', inquiry.id, {
+    rating: inquiry.csat.rating,
+    comment: inquiry.csat.comment,
+    actor: inquiry.name,
+    role: 'customer',
+  });
+
+  if (inquiry.csat.rating <= 2) {
+    await fireRuleAlert(store, 'low_csat_alert', {
+      ...inquiry,
+      status: `${inquiry.csat.rating}/5 ★ (${inquiry.status})`,
+    });
+  }
+
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: 'portal' });
+  res.json(sanitizePublicTicket(inquiry));
+}));
+
 app.get('/api/dashboard', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
@@ -680,6 +772,7 @@ app.get('/api/dashboard', wrap(async (req, res) => {
   const pending = active.filter((item) => item.status === 'pending_approval').length;
   const approved = active.filter((item) => item.status === 'approved').length;
   const sent = active.filter((item) => item.status === 'sent').length;
+  const rated = visible.filter((item) => typeof item.csat?.rating === 'number');
   res.json({
     total: active.length,
     pending,
@@ -687,6 +780,13 @@ app.get('/api/dashboard', wrap(async (req, res) => {
     sent,
     archived: visible.length - active.length,
     contacts: hasPermission(user, 'viewContacts') ? store.contacts.length : 0,
+    csat: {
+      count: rated.length,
+      average: rated.length ? Number((rated.reduce((sum, x) => sum + x.csat.rating, 0) / rated.length).toFixed(2)) : null,
+      positiveRate: rated.length
+        ? Math.round((rated.filter((x) => x.csat.rating >= 4).length / rated.length) * 100)
+        : null,
+    },
   });
 }));
 
@@ -753,24 +853,101 @@ app.get('/api/audit', wrap(async (req, res) => {
   if (!auth) return;
   if (denyIfMissingPerm(auth.user, 'viewAudit', res, 'Compliance audit logs require audit view permission.')) return;
 
-  const typeFilter = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : '';
-  const roleFilter = typeof req.query.role === 'string' ? req.query.role.trim().toLowerCase() : '';
-  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+  res.json(filterAuditEntries(auth.store.audit, req.query));
+}));
 
-  const filtered = auth.store.audit.filter((entry) => {
-    if (typeFilter && typeFilter !== 'all' && !entry.type.toLowerCase().includes(typeFilter)) return false;
-    if (roleFilter && roleFilter !== 'all') {
-      const entryRole = String(entry.detail?.role || '').toLowerCase();
-      if (entryRole !== roleFilter) return false;
-    }
+app.get('/api/export/inquiries.csv', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'exportCsv', res, 'CSV export access is restricted for your account.')) return;
+
+  const { store, user } = auth;
+  const includeArchived = String(req.query?.includeArchived || '').toLowerCase() === 'true';
+  const statusFilter = typeof req.query?.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+  const q = typeof req.query?.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+  const rows = store.inquiries.filter((item) => {
+    if (!canAccessInquiry(user, item)) return false;
+    if (!includeArchived && item.archivedAt) return false;
+    if (statusFilter && statusFilter !== 'all' && item.status.toLowerCase() !== statusFilter) return false;
     if (q) {
-      const haystack = `${entry.type} ${entry.entityId} ${JSON.stringify(entry.detail || {})}`.toLowerCase();
-      if (!haystack.includes(q)) return false;
+      const hay = `${item.name} ${item.email} ${item.subject} ${item.assignee || ''} ${item.classification?.category || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
     }
     return true;
   });
 
-  res.json(filtered);
+  const csv = buildCsvDocument(
+    [
+      'ID', 'Reference', 'Created At', 'Updated At', 'Name', 'Email', 'Channel',
+      'Category', 'Priority', 'Status', 'Assignee', 'SLA Target Hours', 'CSAT Rating', 'CSAT Comment', 'Subject',
+    ],
+    rows.map((item) => [
+      item.id,
+      item.id.slice(0, 8),
+      item.createdAt,
+      item.updatedAt,
+      item.name,
+      item.email,
+      item.channel || 'web_form',
+      item.classification?.category || 'general',
+      item.classification?.priority || 'medium',
+      item.status,
+      item.assignee || 'Unassigned',
+      item.slaTargetHours ?? '',
+      item.csat?.rating ?? '',
+      item.csat?.comment ?? '',
+      item.subject,
+    ]),
+  );
+
+  logAudit(store, 'export_downloaded', 'inquiries_csv', {
+    format: 'csv',
+    scope: 'inquiries',
+    count: rows.length,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="flowpilot-inquiries.csv"');
+  res.send(csv);
+}));
+
+app.get('/api/export/audit.csv', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'exportCsv', res, 'CSV export access is restricted for your account.')) return;
+  if (denyIfMissingPerm(auth.user, 'viewAudit', res, 'Compliance audit logs require audit view permission.')) return;
+
+  const { store, user } = auth;
+  const entries = filterAuditEntries(store.audit, req.query);
+  const csv = buildCsvDocument(
+    ['ID', 'Timestamp', 'Event Type', 'Entity ID', 'Actor', 'Role', 'Detail'],
+    entries.map((entry) => [
+      entry.id,
+      entry.at,
+      entry.type,
+      entry.entityId,
+      entry.detail?.actor || '',
+      entry.detail?.role || '',
+      JSON.stringify(entry.detail || {}),
+    ]),
+  );
+
+  logAudit(store, 'export_downloaded', 'audit_csv', {
+    format: 'csv',
+    scope: 'audit',
+    count: entries.length,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="flowpilot-audit.csv"');
+  res.send(csv);
 }));
 
 app.get('/api/rules', wrap(async (req, res) => {

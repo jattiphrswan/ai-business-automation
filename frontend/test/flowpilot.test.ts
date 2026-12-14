@@ -129,5 +129,23 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(summary.sentTotal, 1);
     assert.equal(summary.slaBreachedCount, 1);
     assert.equal(summary.avgConfidence, 88);
+    assert.equal(summary.csatCount, 0);
+    assert.equal(summary.avgCsat, null);
+  });
+
+  it('computes CSAT average, positive rate, and star distribution metrics', () => {
+    const ratedInquiries: FlowInquiry[] = [
+      { ...sampleInquiries[0], csat: { rating: 5, comment: 'Fast help', ratedAt: '2026-12-08T12:00:00.000Z' } },
+      { ...sampleInquiries[1], csat: { rating: 4, ratedAt: '2026-12-08T12:05:00.000Z' } },
+      { ...sampleInquiries[2], csat: { rating: 2, comment: 'Took too long', ratedAt: '2026-12-08T12:10:00.000Z' } },
+    ];
+    const summary = computeAnalyticsSummary(ratedInquiries, rules, baseNow);
+    assert.equal(summary.csatCount, 3);
+    assert.equal(summary.avgCsat, 3.67);
+    assert.equal(summary.positiveCsatPct, 67);
+    assert.equal(summary.csatDistribution.find((d) => d.stars === 5)?.count, 1);
+    assert.equal(summary.csatDistribution.find((d) => d.stars === 4)?.count, 1);
+    assert.equal(summary.csatDistribution.find((d) => d.stars === 2)?.count, 1);
+    assert.equal(summary.csatDistribution.find((d) => d.stars === 1)?.count, 0);
   });
 });

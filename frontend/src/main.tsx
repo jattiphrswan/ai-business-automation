@@ -54,6 +54,7 @@ import {
   Shield,
   Eye,
   EyeOff,
+  Star,
 } from 'lucide-react';
 import './styles/app.css';
 import {
@@ -198,6 +199,11 @@ interface Inquiry {
   thread?: ThreadMessage[];
   slaTargetHours?: number;
   slaDeadline?: string;
+  csat?: {
+    rating: number;
+    comment?: string;
+    ratedAt: string;
+  };
   archivedAt?: string;
   sentAt?: string;
   createdAt: string;
@@ -516,12 +522,17 @@ function App() {
     category: string;
     status: string;
     slaTargetHours?: number;
+    canRate?: boolean;
+    csat?: { rating: number; comment?: string; ratedAt: string };
     createdAt: string;
     updatedAt: string;
     thread: { id: string; sender: 'customer' | 'agent'; author: string; body: string; at: string }[];
   } | null>(null);
   const [portalReplyText, setPortalReplyText] = useState('');
   const [portalReplying, setPortalReplying] = useState(false);
+  const [portalRatingScore, setPortalRatingScore] = useState<number>(5);
+  const [portalRatingComment, setPortalRatingComment] = useState('');
+  const [portalRatingSubmitting, setPortalRatingSubmitting] = useState(false);
 
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [managedUsers, setManagedUsers] = useState<AuthUser[]>([]);
@@ -1865,37 +1876,48 @@ function App() {
     }
   }
 
-  // Export to CSV
-  function handleExportCSV() {
+  async function downloadCsvFromEndpoint(endpoint: string, fallbackFilename: string) {
     if (!hasPerm('exportCsv')) {
       setFeedback({ text: 'CSV export permission is restricted for your account.', type: 'error' });
       return;
     }
+    try {
+      const token = authToken || (typeof window !== 'undefined' ? localStorage.getItem(TOKEN_STORAGE_KEY) || '' : '');
+      const res = await fetch(`${API}${endpoint}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'CSV export failed.');
+      }
+      const csvText = await res.text();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', fallbackFilename);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setFeedback({ text: `Downloaded ${fallbackFilename} (audit logged).`, type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  // Export Inquiries CSV (RBAC-scoped & formula-safe backend export)
+  function handleExportCSV() {
     if (displayedList.length === 0) return;
-
-    const headers = ['ID', 'Name', 'Email', 'Subject', 'Category', 'Priority', 'Channel', 'Status', 'Created At', 'Sent At'];
-    const rows = displayedList.map((item) => [
-      item.id,
-      `"${item.name.replace(/"/g, '""')}"`,
-      `"${item.email.replace(/"/g, '""')}"`,
-      `"${item.subject.replace(/"/g, '""')}"`,
-      item.classification.category,
-      item.classification.priority,
-      item.channel || 'web_form',
-      item.status,
-      item.createdAt,
-      item.sentAt || '',
-    ]);
-
-    const csvContent = [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `flowpilot_inquiries_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const params = new URLSearchParams();
+    if (activeTab === 'archived') params.set('includeArchived', 'true');
+    if (selectedStatus !== 'all') params.set('status', selectedStatus);
+    if (searchQuery.trim()) params.set('q', searchQuery.trim());
+    const qs = params.toString();
+    void downloadCsvFromEndpoint(
+      `/api/export/inquiries.csv${qs ? `?${qs}` : ''}`,
+      `flowpilot_inquiries_${new Date().toISOString().slice(0, 10)}.csv`,
+    );
   }
 
   // Filtered Audit Logs & CSV Export
@@ -1934,32 +1956,15 @@ function App() {
   }, [auditLogs, auditGroupFilter, auditRoleFilter, auditSearch]);
 
   function handleExportAuditCSV() {
-    if (!hasPerm('exportCsv')) {
-      setFeedback({ text: 'Audit CSV export permission is restricted for your account.', type: 'error' });
-      return;
-    }
     if (filteredAuditLogs.length === 0) return;
-
-    const headers = ['ID', 'Timestamp', 'Event Type', 'Entity ID', 'Actor', 'Role', 'Details'];
-    const rows = filteredAuditLogs.map((log) => [
-      log.id,
-      log.at,
-      log.type,
-      log.entityId,
-      `"${String(log.detail?.actor || 'system').replace(/"/g, '""')}"`,
-      String(log.detail?.role || 'system'),
-      `"${JSON.stringify(log.detail).replace(/"/g, '""')}"`,
-    ]);
-
-    const csvContent = [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `flowpilot_audit_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const params = new URLSearchParams();
+    if (auditRoleFilter !== 'all') params.set('role', auditRoleFilter);
+    if (auditSearch.trim()) params.set('q', auditSearch.trim());
+    const qs = params.toString();
+    void downloadCsvFromEndpoint(
+      `/api/export/audit.csv${qs ? `?${qs}` : ''}`,
+      `flowpilot_audit_${new Date().toISOString().slice(0, 10)}.csv`,
+    );
   }
 
   // Filter & Search Logic
@@ -2084,6 +2089,34 @@ function App() {
       setPortalFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setPortalReplying(false);
+    }
+  }
+
+  async function handlePortalRate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!portalTicket) return;
+    setPortalRatingSubmitting(true);
+    setPortalFeedback(null);
+    try {
+      const res = await fetch(`${API}/api/public/tickets/rate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: portalLookup.email.trim(),
+          ref: portalTicket.refId,
+          rating: portalRatingScore,
+          comment: portalRatingComment.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not save satisfaction rating.');
+      setPortalTicket(data);
+      setPortalRatingComment('');
+      setPortalFeedback({ text: `Thank you for rating this support experience ${portalRatingScore}/5!`, type: 'success' });
+    } catch (err) {
+      setPortalFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setPortalRatingSubmitting(false);
     }
   }
 
@@ -2284,6 +2317,56 @@ function App() {
                       {portalReplying ? 'Sending...' : 'Send Reply'}
                     </button>
                   </form>
+
+                  {(portalTicket.canRate || portalTicket.csat) && (
+                    <div className="csat-box">
+                      <div className="csat-box-header">
+                        <strong>
+                          <Star size={14} /> Customer Satisfaction (CSAT)
+                        </strong>
+                        {portalTicket.csat && (
+                          <span className={`csat-pill ${portalTicket.csat.rating <= 2 ? 'low' : 'good'}`}>
+                            Rated {portalTicket.csat.rating}/5 ★
+                          </span>
+                        )}
+                      </div>
+                      {portalTicket.csat ? (
+                        <p className="contact-info" style={{ marginTop: 6 }}>
+                          {portalTicket.csat.comment
+                            ? `"${portalTicket.csat.comment}"`
+                            : 'Feedback recorded — thank you for helping us improve.'}
+                        </p>
+                      ) : (
+                        <form onSubmit={handlePortalRate} className="csat-form">
+                          <div className="csat-stars" role="radiogroup" aria-label="Rate support quality">
+                            {[1, 2, 3, 4, 5].map((star) => (
+                              <button
+                                key={star}
+                                type="button"
+                                className={`csat-star-btn ${portalRatingScore >= star ? 'selected' : ''}`}
+                                onClick={() => setPortalRatingScore(star)}
+                                aria-label={`Rate ${star} out of 5`}
+                              >
+                                ★
+                              </button>
+                            ))}
+                            <span className="contact-info">{portalRatingScore}/5</span>
+                          </div>
+                          <div className="note-composer">
+                            <input
+                              type="text"
+                              placeholder="Optional feedback about your resolution..."
+                              value={portalRatingComment}
+                              onChange={(e) => setPortalRatingComment(e.target.value)}
+                            />
+                            <button type="submit" className="btn-primary" disabled={portalRatingSubmitting}>
+                              {portalRatingSubmitting ? 'Saving...' : 'Submit Rating'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -2897,6 +2980,19 @@ function App() {
                 <h3>{analyticsData.approvedTotal > 0 ? Math.round((analyticsData.sentTotal / analyticsData.approvedTotal) * 100) : 100}%</h3>
                 <p>Approved responses dispatched ({analyticsData.slaBreachedCount} active SLA breaches)</p>
               </div>
+
+              <div className="kpi-card">
+                <div className="kpi-header">
+                  <span>Customer CSAT Score</span>
+                  <Star size={16} className="text-amber" />
+                </div>
+                <h3>{analyticsData.avgCsat != null ? `${analyticsData.avgCsat} / 5` : 'No ratings'}</h3>
+                <p>
+                  {analyticsData.csatCount > 0
+                    ? `${analyticsData.positiveCsatPct}% positive (4–5★ across ${analyticsData.csatCount} rated)`
+                    : 'Collected automatically via Customer Portal'}
+                </p>
+              </div>
             </div>
 
             <div className="analytics-charts-grid">
@@ -2936,6 +3032,29 @@ function App() {
                       </div>
                       <div className="bar-track">
                         <div className="bar-fill cat-general" style={{ width: `${ch.pct}%` }}></div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <h2>CSAT Rating Distribution</h2>
+                  <p>Customer satisfaction breakdown across resolved support threads.</p>
+                </div>
+                <div className="category-bars">
+                  {analyticsData.csatDistribution.map((bucket) => (
+                    <div className="bar-row" key={bucket.stars}>
+                      <div className="bar-meta">
+                        <span className="bar-label">{bucket.stars} ★</span>
+                        <span className="bar-count">{bucket.count} ({bucket.pct}%)</span>
+                      </div>
+                      <div className="bar-track">
+                        <div
+                          className={`bar-fill ${bucket.stars >= 4 ? 'cat-feature' : bucket.stars === 3 ? 'cat-general' : 'cat-bug'}`}
+                          style={{ width: `${bucket.pct}%` }}
+                        ></div>
                       </div>
                     </div>
                   ))}
@@ -4594,6 +4713,15 @@ function App() {
 
                         <div className="tag-row">
                           {renderChannelBadge(item.channel)}
+                          {item.csat && (
+                            <span
+                              className={`csat-pill ${item.csat.rating <= 2 ? 'low' : 'good'}`}
+                              title={item.csat.comment || `Rated ${item.csat.rating}/5 by customer`}
+                            >
+                              <Star size={11} />
+                              <span>{item.csat.rating}/5</span>
+                            </span>
+                          )}
                           {(() => {
                             const matched = contacts.find((c) => c.email.toLowerCase() === item.email.toLowerCase());
                             const tier = matched?.tier || 'standard';

@@ -959,4 +959,82 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(syncedTicket.thread.length, 2);
     assert.equal(syncedTicket.notes.length, 1);
   });
+
+  it('collects portal CSAT ratings after dispatch, exposes dashboard CSAT metrics, and enforces RBAC + formula-safe CSV exports', async () => {
+    const portalTicket = await api('/api/public/inquiries', 'POST', {}, {
+      name: '=CSVInjectUser',
+      email: 'csat@enterprise.co',
+      subject: '+FormulaSubject Check',
+      message: 'General question about workspace billing permissions.',
+    });
+    assert.equal(portalTicket.status, 201);
+    assert.equal(portalTicket.data.canRate, false);
+
+    // Cannot rate before agent response exists
+    const earlyRate = await api('/api/public/tickets/rate', 'POST', {}, {
+      email: 'csat@enterprise.co',
+      ref: portalTicket.data.refId,
+      rating: 5,
+    });
+    assert.equal(earlyRate.status, 400);
+
+    // Invalid score rejected
+    const invalidRate = await api('/api/public/tickets/rate', 'POST', {}, {
+      email: 'csat@enterprise.co',
+      ref: portalTicket.data.refId,
+      rating: 6,
+    });
+    assert.equal(invalidRate.status, 400);
+
+    // Manager approves and sends an agent reply so ticket becomes eligible for CSAT feedback
+    const approved = await api(`/api/approvals/${portalTicket.data.id}/approve`, 'POST', auth(managerToken));
+    assert.equal(approved.status, 200);
+    const sent = await api(`/api/inquiries/${portalTicket.data.id}/send`, 'POST', auth(managerToken));
+    assert.equal(sent.status, 200);
+
+    const readyLookup = await api(
+      `/api/public/tickets/lookup?email=${encodeURIComponent('csat@enterprise.co')}&ref=${portalTicket.data.refId}`,
+    );
+    assert.equal(readyLookup.status, 200);
+    assert.equal(readyLookup.data.canRate, true);
+
+    const rated = await api('/api/public/tickets/rate', 'POST', {}, {
+      email: 'csat@enterprise.co',
+      ref: portalTicket.data.refId,
+      rating: 5,
+      comment: 'Super clear turnaround!',
+    });
+    assert.equal(rated.status, 200);
+    assert.equal(rated.data.csat.rating, 5);
+    assert.equal(rated.data.csat.comment, 'Super clear turnaround!');
+
+    const dash = await api('/api/dashboard', 'GET', auth(managerToken));
+    assert.equal(dash.status, 200);
+    assert.ok(dash.data.csat.count >= 1);
+    assert.equal(dash.data.csat.average, 5);
+    assert.equal(dash.data.csat.positiveRate, 100);
+
+    // Employee without exportCsv permission is rejected
+    const sarahDenied = await fetch(`${BASE}/api/export/inquiries.csv`, { headers: auth(sarahToken) });
+    assert.equal(sarahDenied.status, 403);
+
+    // Manager exports inquiries CSV and formula prefixes (= / +) are neutralized with leading apostrophe
+    const csvRes = await fetch(`${BASE}/api/export/inquiries.csv`, { headers: auth(managerToken) });
+    assert.equal(csvRes.status, 200);
+    assert.match(csvRes.headers.get('content-type') || '', /text\/csv/);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /'=CSVInjectUser/);
+    assert.match(csvText, /'\+FormulaSubject Check/);
+    assert.match(csvText, /Super clear turnaround!/);
+
+    // Audit CSV requires both exportCsv and viewAudit
+    const sarahAuditCsv = await fetch(`${BASE}/api/export/audit.csv`, { headers: auth(sarahToken) });
+    assert.equal(sarahAuditCsv.status, 403);
+
+    const auditCsvRes = await fetch(`${BASE}/api/export/audit.csv`, { headers: auth(auditorToken) });
+    assert.equal(auditCsvRes.status, 200);
+    const auditCsvText = await auditCsvRes.text();
+    assert.match(auditCsvText, /ticket_rated/);
+    assert.match(auditCsvText, /export_downloaded/);
+  });
 });
