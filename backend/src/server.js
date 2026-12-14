@@ -164,6 +164,17 @@ const replySchema = z.object({
   message: z.string().trim().min(2, 'Reply message must be at least 2 characters').max(5000),
 });
 
+const publicPortalLookupSchema = z.object({
+  email: z.string().trim().email('Valid email address is required'),
+  ref: z.string().trim().min(4, 'Ticket reference is required').max(64),
+});
+
+const publicPortalReplySchema = z.object({
+  email: z.string().trim().email('Valid email address is required'),
+  ref: z.string().trim().min(4, 'Ticket reference is required').max(64),
+  message: z.string().trim().min(2, 'Reply message must be at least 2 characters').max(5000),
+});
+
 const loginSchema = z.object({
   email: z.string().trim().email('Valid email is required'),
   password: z.string().min(1, 'Password is required'),
@@ -574,6 +585,90 @@ app.get('/api/health', wrap(async (_req, res) => {
     mailer: getMailerStatus(),
     timestamp: new Date().toISOString(),
   });
+}));
+
+// Public Customer Support Portal (Strictly Redacted: Never Exposes Drafts or Internal Notes)
+function sanitizePublicTicket(inquiry) {
+  const thread = ensureInquiryThread(inquiry).map((msg) => ({
+    id: msg.id,
+    sender: msg.sender,
+    author: msg.sender === 'customer' ? msg.author : 'Customer Operations Team',
+    body: msg.body,
+    at: msg.at,
+  }));
+  return {
+    id: inquiry.id,
+    refId: inquiry.id.slice(0, 8),
+    name: inquiry.name,
+    subject: inquiry.subject,
+    category: inquiry.classification?.category || 'general',
+    status: inquiry.status,
+    slaTargetHours: inquiry.slaTargetHours,
+    createdAt: inquiry.createdAt,
+    updatedAt: inquiry.updatedAt,
+    thread,
+  };
+}
+
+function findTicketForPortal(store, email, ref) {
+  const emailLower = String(email || '').trim().toLowerCase();
+  const cleanRef = String(ref || '').replace(/^#/, '').trim().toLowerCase();
+  if (!emailLower || !cleanRef) return null;
+  return (
+    (store.inquiries || []).find(
+      (item) =>
+        item.email.toLowerCase() === emailLower &&
+        (item.id.toLowerCase() === cleanRef || item.id.slice(0, 8).toLowerCase() === cleanRef)
+    ) || null
+  );
+}
+
+app.post('/api/public/inquiries', wrap(async (req, res) => {
+  const parsed = inquirySchema.safeParse({ ...(req.body || {}), channel: 'web_form' });
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Validation failed', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const inquiry = await ingestInquiry(store, parsed.data, 'portal');
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: 'portal' });
+  res.status(201).json(sanitizePublicTicket(inquiry));
+}));
+
+app.get('/api/public/tickets/lookup', wrap(async (req, res) => {
+  const parsed = publicPortalLookupSchema.safeParse({
+    email: req.query?.email || '',
+    ref: req.query?.ref || '',
+  });
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Valid email and ticket reference ID are required' });
+  }
+
+  const store = await readStore();
+  const inquiry = findTicketForPortal(store, parsed.data.email, parsed.data.ref);
+  if (!inquiry) {
+    return res.status(404).json({ error: 'No ticket found matching that email and reference ID.' });
+  }
+  res.json(sanitizePublicTicket(inquiry));
+}));
+
+app.post('/api/public/tickets/reply', wrap(async (req, res) => {
+  const parsed = publicPortalReplySchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid reply request', issues: parsed.error.flatten() });
+  }
+
+  const store = await readStore();
+  const inquiry = findTicketForPortal(store, parsed.data.email, parsed.data.ref);
+  if (!inquiry) {
+    return res.status(404).json({ error: 'No ticket found matching that email and reference ID.' });
+  }
+
+  await appendCustomerReply(store, inquiry, parsed.data.message, 'portal', { actor: inquiry.name, role: 'customer' });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: 'portal' });
+  res.status(201).json(sanitizePublicTicket(inquiry));
 }));
 
 app.get('/api/dashboard', wrap(async (req, res) => {

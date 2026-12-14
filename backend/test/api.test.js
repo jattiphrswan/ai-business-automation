@@ -901,4 +901,62 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(deleted.status, 200);
     assert.equal(deleted.data.some((p) => p.id === pb.id), false);
   });
+
+  it('supports Customer Self-Service Portal submission, redacted lookup, and reply syncing', async () => {
+    const submitted = await api('/api/public/inquiries', 'POST', {}, {
+      name: 'Taylor Customer',
+      email: 'taylor@acme-client.com',
+      subject: 'SSO login redirect issue',
+      message: 'Our team gets a 400 error when redirecting back from Okta SSO.',
+    });
+    assert.equal(submitted.status, 201);
+    assert.ok(submitted.data.id);
+    assert.equal(submitted.data.refId.length, 8);
+    assert.equal(submitted.data.draft, undefined);
+    assert.equal(submitted.data.notes, undefined);
+    assert.equal(submitted.data.assignee, undefined);
+    assert.equal(submitted.data.confidence, undefined);
+    assert.equal(submitted.data.thread.length, 1);
+
+    const wrongEmail = await api(
+      `/api/public/tickets/lookup?email=${encodeURIComponent('wrong@acme-client.com')}&ref=${submitted.data.refId}`,
+    );
+    assert.equal(wrongEmail.status, 404);
+
+    const wrongRef = await api(
+      `/api/public/tickets/lookup?email=${encodeURIComponent('taylor@acme-client.com')}&ref=DEAD1234`,
+    );
+    assert.equal(wrongRef.status, 404);
+
+    const noted = await api(`/api/inquiries/${submitted.data.id}/notes`, 'POST', auth(managerToken), {
+      text: 'Internal check — verify Okta metadata URL before replying.',
+    });
+    assert.equal(noted.status, 201);
+
+    const lookedUp = await api(
+      `/api/public/tickets/lookup?email=${encodeURIComponent('taylor@acme-client.com')}&ref=${encodeURIComponent(`#${submitted.data.refId}`)}`,
+    );
+    assert.equal(lookedUp.status, 200);
+    assert.equal(lookedUp.data.id, submitted.data.id);
+    assert.equal(lookedUp.data.draft, undefined);
+    assert.equal(lookedUp.data.notes, undefined);
+    assert.equal(lookedUp.data.assignee, undefined);
+    assert.equal(lookedUp.data.thread.some((t) => String(t.body || '').includes('Okta metadata URL')), false);
+
+    const replied = await api('/api/public/tickets/reply', 'POST', {}, {
+      email: 'taylor@acme-client.com',
+      ref: submitted.data.refId,
+      message: 'Attaching the screenshot — the error code is AADSTS50011.',
+    });
+    assert.equal(replied.status, 201);
+    assert.equal(replied.data.thread.length, 2);
+    assert.match(replied.data.thread[1].body, /AADSTS50011/);
+
+    const staffList = await api('/api/inquiries', 'GET', auth(managerToken));
+    assert.equal(staffList.status, 200);
+    const syncedTicket = staffList.data.find((item) => item.id === submitted.data.id);
+    assert.ok(syncedTicket);
+    assert.equal(syncedTicket.thread.length, 2);
+    assert.equal(syncedTicket.notes.length, 1);
+  });
 });

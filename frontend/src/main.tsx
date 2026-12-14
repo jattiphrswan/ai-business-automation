@@ -498,6 +498,31 @@ function App() {
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
+  // Public Customer Self-Service Portal State
+  const [portalMode, setPortalMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.pathname.endsWith('/portal') || new URLSearchParams(window.location.search).has('portal');
+  });
+  const [portalForm, setPortalForm] = useState({ name: '', email: '', subject: '', message: '' });
+  const [portalSubmitting, setPortalSubmitting] = useState(false);
+  const [portalFeedback, setPortalFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const [portalLookup, setPortalLookup] = useState({ email: '', ref: '' });
+  const [portalLookingUp, setPortalLookingUp] = useState(false);
+  const [portalTicket, setPortalTicket] = useState<{
+    id: string;
+    refId: string;
+    name: string;
+    subject: string;
+    category: string;
+    status: string;
+    slaTargetHours?: number;
+    createdAt: string;
+    updatedAt: string;
+    thread: { id: string; sender: 'customer' | 'agent'; author: string; body: string; at: string }[];
+  } | null>(null);
+  const [portalReplyText, setPortalReplyText] = useState('');
+  const [portalReplying, setPortalReplying] = useState(false);
+
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [managedUsers, setManagedUsers] = useState<AuthUser[]>([]);
   const [creatingUser, setCreatingUser] = useState(false);
@@ -1988,6 +2013,80 @@ function App() {
     }
   }
 
+  async function handlePortalSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setPortalSubmitting(true);
+    setPortalFeedback(null);
+    try {
+      const res = await fetch(`${API}/api/public/inquiries`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(portalForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not submit support request.');
+      setPortalTicket(data);
+      setPortalLookup({ email: portalForm.email, ref: data.refId });
+      setPortalForm({ name: '', email: '', subject: '', message: '' });
+      setPortalFeedback({
+        text: `Request received! Your tracking reference is #${data.refId} (${data.slaTargetHours || 24}h SLA target).`,
+        type: 'success',
+      });
+    } catch (err) {
+      setPortalFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setPortalSubmitting(false);
+    }
+  }
+
+  async function handlePortalLookup(e: React.FormEvent) {
+    e.preventDefault();
+    setPortalLookingUp(true);
+    setPortalFeedback(null);
+    try {
+      const params = new URLSearchParams({
+        email: portalLookup.email.trim(),
+        ref: portalLookup.ref.trim(),
+      });
+      const res = await fetch(`${API}/api/public/tickets/lookup?${params.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Ticket not found.');
+      setPortalTicket(data);
+    } catch (err) {
+      setPortalTicket(null);
+      setPortalFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setPortalLookingUp(false);
+    }
+  }
+
+  async function handlePortalReply(e: React.FormEvent) {
+    e.preventDefault();
+    if (!portalTicket || portalReplyText.trim().length < 2) return;
+    setPortalReplying(true);
+    setPortalFeedback(null);
+    try {
+      const res = await fetch(`${API}/api/public/tickets/reply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: portalLookup.email.trim(),
+          ref: portalTicket.refId,
+          message: portalReplyText.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not send reply.');
+      setPortalTicket(data);
+      setPortalReplyText('');
+      setPortalFeedback({ text: 'Your follow-up reply has been sent to the support team.', type: 'success' });
+    } catch (err) {
+      setPortalFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setPortalReplying(false);
+    }
+  }
+
   if (authChecking) {
     return (
       <div className="login-shell">
@@ -2000,6 +2099,194 @@ function App() {
               <h2>FlowPilot</h2>
               <span>Verifying active session...</span>
             </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!currentUser && portalMode) {
+    return (
+      <div className="portal-shell">
+        <div className="portal-container">
+          <header className="portal-header">
+            <div className="login-brand" style={{ marginBottom: 0 }}>
+              <div className="brand-badge">
+                <Globe size={20} />
+              </div>
+              <div>
+                <h2>FlowPilot Help Center</h2>
+                <span>Submit Support Requests &amp; Track Live Ticket Updates</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setPortalMode(false);
+                setPortalFeedback(null);
+              }}
+            >
+              <LogIn size={15} />
+              <span>Staff Sign In</span>
+            </button>
+          </header>
+
+          {portalFeedback && (
+            <div className={`alert-banner ${portalFeedback.type}`} style={{ marginBottom: 16 }}>
+              {portalFeedback.type === 'error' ? <AlertTriangle size={18} /> : <CheckCircle2 size={18} />}
+              <span>{portalFeedback.text}</span>
+              <button onClick={() => setPortalFeedback(null)} className="alert-close">
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          <div className="portal-grid">
+            <section className="card">
+              <div className="card-header">
+                <div>
+                  <h2>Submit New Support Request</h2>
+                  <p>Receive an instant reference code to track responses anytime.</p>
+                </div>
+              </div>
+              <form onSubmit={handlePortalSubmit} className="inquiry-form">
+                <div className="form-row">
+                  <div className="form-group">
+                    <label htmlFor="portal-name">Your Name</label>
+                    <input
+                      id="portal-name"
+                      required
+                      minLength={2}
+                      placeholder="Alex Morgan"
+                      value={portalForm.name}
+                      onChange={(e) => setPortalForm({ ...portalForm, name: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="portal-email">Email Address</label>
+                    <input
+                      id="portal-email"
+                      type="email"
+                      required
+                      placeholder="alex@company.com"
+                      value={portalForm.email}
+                      onChange={(e) => setPortalForm({ ...portalForm, email: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <div className="form-group">
+                  <label htmlFor="portal-subject">Subject</label>
+                  <input
+                    id="portal-subject"
+                    required
+                    minLength={3}
+                    placeholder="Brief summary of your question"
+                    value={portalForm.subject}
+                    onChange={(e) => setPortalForm({ ...portalForm, subject: e.target.value })}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="portal-message">Details</label>
+                  <textarea
+                    id="portal-message"
+                    required
+                    minLength={10}
+                    rows={4}
+                    placeholder="Describe your request in detail..."
+                    value={portalForm.message}
+                    onChange={(e) => setPortalForm({ ...portalForm, message: e.target.value })}
+                  />
+                </div>
+                <button type="submit" className="btn-primary" disabled={portalSubmitting}>
+                  <Send size={15} />
+                  <span>{portalSubmitting ? 'Submitting...' : 'Submit Request'}</span>
+                </button>
+              </form>
+            </section>
+
+            <section className="card">
+              <div className="card-header">
+                <div>
+                  <h2>Track Existing Ticket</h2>
+                  <p>Enter your email and 8-character ticket reference ID.</p>
+                </div>
+              </div>
+              <form onSubmit={handlePortalLookup} className="inquiry-form">
+                <div className="form-row">
+                  <div className="form-group">
+                    <label htmlFor="lookup-email">Email Address</label>
+                    <input
+                      id="lookup-email"
+                      type="email"
+                      required
+                      placeholder="alex@company.com"
+                      value={portalLookup.email}
+                      onChange={(e) => setPortalLookup({ ...portalLookup, email: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="lookup-ref">Reference ID</label>
+                    <input
+                      id="lookup-ref"
+                      required
+                      minLength={4}
+                      placeholder="e.g. a1b2c3d4"
+                      value={portalLookup.ref}
+                      onChange={(e) => setPortalLookup({ ...portalLookup, ref: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <button type="submit" className="btn-secondary" disabled={portalLookingUp}>
+                  <Search size={15} />
+                  <span>{portalLookingUp ? 'Looking up...' : 'Check Ticket Status'}</span>
+                </button>
+              </form>
+
+              {portalTicket && (
+                <div className="thread-panel" style={{ marginTop: 18 }}>
+                  <div className="inquiry-header" style={{ marginBottom: 10 }}>
+                    <div>
+                      <h4>
+                        #{portalTicket.refId} · {portalTicket.subject}
+                      </h4>
+                      <span className="contact-info">
+                        Category: {portalTicket.category.toUpperCase()} · Target SLA: {portalTicket.slaTargetHours || 24}h
+                      </span>
+                    </div>
+                    <span className={`status-badge ${portalTicket.status}`}>
+                      {portalTicket.status.replace('_', ' ')}
+                    </span>
+                  </div>
+
+                  <div className="thread-timeline">
+                    {portalTicket.thread.map((msg) => (
+                      <div key={msg.id} className={`thread-bubble ${msg.sender}`}>
+                        <div className="thread-bubble-meta">
+                          <strong>{msg.sender === 'customer' ? 'You' : msg.author}</strong>
+                          <span>{new Date(msg.at).toLocaleString()}</span>
+                        </div>
+                        <p>{msg.body}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <form onSubmit={handlePortalReply} className="note-composer" style={{ marginTop: 12 }}>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      placeholder="Write a follow-up message..."
+                      value={portalReplyText}
+                      onChange={(e) => setPortalReplyText(e.target.value)}
+                    />
+                    <button type="submit" className="btn-add-note" disabled={portalReplying || portalReplyText.trim().length < 2}>
+                      {portalReplying ? 'Sending...' : 'Send Reply'}
+                    </button>
+                  </form>
+                </div>
+              )}
+            </section>
           </div>
         </div>
       </div>
@@ -2077,6 +2364,20 @@ function App() {
           <p className="login-footer-note">
             Need access or higher permissions? Contact your Workspace Admin.
           </p>
+          <div style={{ textAlign: 'center', marginTop: 12 }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ width: '100%', justifyContent: 'center' }}
+              onClick={() => {
+                setPortalMode(true);
+                setPortalFeedback(null);
+              }}
+            >
+              <Globe size={15} />
+              <span>Customer Support Portal &rarr;</span>
+            </button>
+          </div>
         </div>
       </div>
     );

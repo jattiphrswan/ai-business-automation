@@ -2933,6 +2933,40 @@ button, input, textarea, select {
   margin-bottom: 10px;
 }
 
+/* Customer Self-Service Support Portal */
+.portal-shell {
+  min-height: 100vh;
+  background: radial-gradient(circle at top right, #eef2ff 0%, #f8fafc 45%, #f1f5f9 100%);
+  padding: 28px 20px 48px;
+}
+
+.portal-container {
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.portal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px 22px;
+  box-shadow: var(--shadow-sm);
+}
+
+.portal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {
@@ -2948,7 +2982,8 @@ button, input, textarea, select {
     grid-template-columns: 1fr;
   }
   .rules-grid,
-  .webhook-grid {
+  .webhook-grid,
+  .portal-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -3050,5 +3085,14 @@ button, input, textarea, select {
   .perm-toggle-grid,
   .create-user-grid {
     grid-template-columns: 1fr;
+  }
+
+  .portal-shell {
+    padding: 16px 12px 32px;
+  }
+
+  .portal-header {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
