@@ -6,7 +6,17 @@ import cors from 'cors';
 import helmet from 'helmet';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { initStore, readStore, writeStore, logAudit, recordWebhookLog, getStorageInfo, DEFAULT_RULES, DEFAULT_ALERTS } from './services/store.js';
+import {
+  initStore,
+  readStore,
+  writeStore,
+  logAudit,
+  recordWebhookLog,
+  pushNotification,
+  getStorageInfo,
+  DEFAULT_RULES,
+  DEFAULT_ALERTS,
+} from './services/store.js';
 import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus, verifyMailerConnection, sendTestEmail } from './services/mailer.js';
 import { sendAlertNotification } from './services/alerts.js';
@@ -808,6 +818,15 @@ app.post('/api/public/tickets/rate', wrap(async (req, res) => {
   });
 
   if (inquiry.csat.rating <= 2) {
+    pushNotification(store, {
+      type: 'low_csat',
+      severity: 'urgent',
+      title: `Low CSAT (${inquiry.csat.rating}/5 ★) on #${inquiry.id.slice(0, 8)}`,
+      body: inquiry.csat.comment || inquiry.subject,
+      inquiryId: inquiry.id,
+      assignee: inquiry.assignee || null,
+      actor: inquiry.name,
+    });
     await fireRuleAlert(store, 'low_csat_alert', {
       ...inquiry,
       status: `${inquiry.csat.rating}/5 ★ (${inquiry.status})`,
@@ -817,6 +836,69 @@ app.post('/api/public/tickets/rate', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: 'portal' });
   res.json(sanitizePublicTicket(inquiry));
+}));
+
+function canSeeNotification(user, notification) {
+  if (!user || !user.active) return false;
+  if (user.role === 'admin' || user.role === 'manager' || hasPermission(user, 'viewAllTickets')) {
+    return true;
+  }
+  return Boolean(notification.assignee && notification.assignee === user.name);
+}
+
+function buildUserNotificationsPayload(store, user) {
+  const visible = (store.notifications || [])
+    .filter((n) => canSeeNotification(user, n))
+    .slice(0, 40)
+    .map((n) => {
+      const read = Array.isArray(n.readByUserIds) && n.readByUserIds.includes(user.id);
+      return {
+        id: n.id,
+        type: n.type,
+        severity: n.severity || 'info',
+        title: n.title,
+        body: n.body,
+        inquiryId: n.inquiryId,
+        assignee: n.assignee,
+        actor: n.actor,
+        at: n.at,
+        read,
+      };
+    });
+  return {
+    items: visible,
+    unreadCount: visible.filter((n) => !n.read).length,
+  };
+}
+
+app.get('/api/notifications', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(buildUserNotificationsPayload(auth.store, auth.user));
+}));
+
+app.post('/api/notifications/read', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  const markAll = req.body?.all === true;
+  const ids = Array.isArray(req.body?.ids) ? new Set(req.body.ids) : null;
+
+  let changed = false;
+  for (const n of store.notifications || []) {
+    if (!canSeeNotification(user, n)) continue;
+    if (markAll || (ids && ids.has(n.id))) {
+      if (!Array.isArray(n.readByUserIds)) n.readByUserIds = [];
+      if (!n.readByUserIds.includes(user.id)) {
+        n.readByUserIds.push(user.id);
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    await writeStore(store);
+  }
+  res.json(buildUserNotificationsPayload(store, user));
 }));
 
 app.get('/api/dashboard', wrap(async (req, res) => {
@@ -1405,8 +1487,17 @@ async function runAutoSlaMonitorSweep() {
 
       const alerts = store.alerts || DEFAULT_ALERTS;
       let alertDispatched = false;
+      const top = newlyBreached[0];
+      pushNotification(store, {
+        type: 'sla_breach',
+        severity: 'warning',
+        title: `${newlyBreached.length} SLA breach(es) detected`,
+        body: `Oldest: "${top.subject}" (${top.overdueHours}h overdue)`,
+        inquiryId: top.id,
+        assignee: top.assignee && top.assignee !== 'Unassigned' ? top.assignee : null,
+        actor: 'Scheduled SLA Monitor',
+      });
       if (alerts.enabled && alerts.webhookUrl) {
-        const top = newlyBreached[0];
         const result = await sendAlertNotification(alerts, 'sla_breach_alert', {
           message: `Scheduled SLA Monitor: ${newlyBreached.length} newly breached ticket(s) (${snapshot.atRiskCount} at risk). Oldest: "${top.subject}" (${top.overdueHours}h overdue, owner: ${top.assignee}).`,
           breachedCount: newlyBreached.length,
@@ -1781,6 +1872,17 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
     actor: user.name,
     role: user.role,
   });
+  if (nextAssignee && nextAssignee !== user.name) {
+    pushNotification(store, {
+      type: 'ticket_assigned',
+      severity: 'info',
+      title: `Ticket assigned: ${inquiry.subject}`,
+      body: `#${inquiry.id.slice(0, 8)} assigned to ${nextAssignee} by ${user.name}`,
+      inquiryId: inquiry.id,
+      assignee: nextAssignee,
+      actor: user.name,
+    });
+  }
 
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
@@ -2024,6 +2126,15 @@ async function appendCustomerReply(store, inquiry, replyMessage, source = 'ui', 
     priority: effectivePriority,
     source,
     ...actorMeta,
+  });
+  pushNotification(store, {
+    type: 'customer_reply',
+    severity: 'info',
+    title: `Customer reply on #${inquiry.id.slice(0, 8)}`,
+    body: `${inquiry.name}: ${replyMessage.slice(0, 90)}`,
+    inquiryId: inquiry.id,
+    assignee: inquiry.assignee || null,
+    actor: inquiry.name,
   });
 
   const alerts = store.alerts || DEFAULT_ALERTS;

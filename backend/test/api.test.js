@@ -1161,4 +1161,60 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(mergeAudit.status, 200);
     assert.ok(mergeAudit.data.some((a) => a.entityId === primary.data.id));
   });
+
+  it('delivers RBAC-scoped operational notifications on assignment, customer replies, and low CSAT with read tracking', async () => {
+    const sarahTicket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Notif Client',
+      email: 'notif@client.io',
+      subject: 'Invoice refund alert test',
+      message: 'General question about our invoice tax ID.',
+    });
+    assert.equal(sarahTicket.status, 201);
+
+    // Assign specifically to Sarah Chen so she receives a scoped notification
+    const assigned = await api(`/api/inquiries/${sarahTicket.data.id}/assign`, 'PATCH', auth(managerToken), {
+      assignee: 'Sarah Chen (Billing)',
+    });
+    assert.equal(assigned.status, 200);
+
+    // Assign a separate ticket to Marcus; Sarah must NOT see Marcus's assignment notification
+    const marcusTicket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Marcus Client',
+      email: 'marcus-notif@client.io',
+      subject: 'Marcus only ticket alert',
+      message: 'Need technical webhook debug assistance.',
+    });
+    assert.equal(marcusTicket.status, 201);
+    await api(`/api/inquiries/${marcusTicket.data.id}/assign`, 'PATCH', auth(managerToken), {
+      assignee: 'Marcus Vance (Tech Ops)',
+    });
+
+    // Customer submits low CSAT (2 stars) after manager sends Sarah's ticket
+    await api(`/api/approvals/${sarahTicket.data.id}/approve`, 'POST', auth(managerToken));
+    await api(`/api/inquiries/${sarahTicket.data.id}/send`, 'POST', auth(managerToken));
+    const lowCsat = await api('/api/public/tickets/rate', 'POST', {}, {
+      email: 'notif@client.io',
+      ref: sarahTicket.data.id.slice(0, 8),
+      rating: 2,
+      comment: 'Still waiting on invoice PDF copy.',
+    });
+    assert.equal(lowCsat.status, 200);
+
+    const sarahFeed = await api('/api/notifications', 'GET', auth(sarahToken));
+    assert.equal(sarahFeed.status, 200);
+    assert.ok(sarahFeed.data.unreadCount >= 2);
+    assert.ok(sarahFeed.data.items.some((n) => n.inquiryId === sarahTicket.data.id && n.type === 'ticket_assigned'));
+    assert.ok(sarahFeed.data.items.some((n) => n.inquiryId === sarahTicket.data.id && n.severity === 'urgent'));
+    assert.equal(sarahFeed.data.items.some((n) => n.inquiryId === marcusTicket.data.id), false);
+
+    // Mark Sarah's notifications read; manager's unread count for those alerts stays independent
+    const readRes = await api('/api/notifications/read', 'POST', auth(sarahToken), { all: true });
+    assert.equal(readRes.status, 200);
+    assert.equal(readRes.data.unreadCount, 0);
+
+    const managerFeed = await api('/api/notifications', 'GET', auth(managerToken));
+    assert.equal(managerFeed.status, 200);
+    assert.ok(managerFeed.data.unreadCount >= 1);
+    assert.ok(managerFeed.data.items.some((n) => n.inquiryId === marcusTicket.data.id));
+  });
 });

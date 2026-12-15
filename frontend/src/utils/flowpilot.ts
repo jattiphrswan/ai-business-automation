@@ -322,3 +322,31 @@ export function findRelatedOpenTickets<
     )
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
+
+export type QuickViewKey = 'all' | 'mine' | 'sla_risk' | 'unassigned' | 'low_csat';
+
+export function applyQuickViewPreset<T extends FlowInquiry>(
+  list: T[],
+  preset: QuickViewKey,
+  currentUserName: string,
+  rules: FlowRules,
+  nowMs = Date.now(),
+): T[] {
+  if (preset === 'all') return list;
+  if (preset === 'mine') {
+    return list.filter((item) => item.assignee === currentUserName);
+  }
+  if (preset === 'unassigned') {
+    return list.filter((item) => !item.assignee);
+  }
+  if (preset === 'low_csat') {
+    return list.filter((item) => typeof item.csat?.rating === 'number' && item.csat.rating <= 2);
+  }
+  if (preset === 'sla_risk') {
+    return list.filter((item) => {
+      const state = computeSlaBadge(item, rules, nowMs).state;
+      return state === 'breached' || state === 'at-risk';
+    });
+  }
+  return list;
+}

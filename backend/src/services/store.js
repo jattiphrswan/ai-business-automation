@@ -10,8 +10,8 @@ const jsonSeedPath = path.resolve(backendRoot, process.env.DATA_FILE || './src/d
 const dbPath = process.env.DB_FILE
   ? path.resolve(backendRoot, process.env.DB_FILE)
   : process.env.DATA_FILE
-  ? path.resolve(backendRoot, process.env.DATA_FILE.replace(/\.json$/i, '.db'))
-  : path.resolve(backendRoot, './src/data/flowpilot.db');
+    ? path.resolve(backendRoot, process.env.DATA_FILE.replace(/\.json$/i, '.db'))
+    : path.resolve(backendRoot, './src/data/flowpilot.db');
 
 export const DEFAULT_RULES = {
   confidenceThreshold: 0.85,
@@ -193,10 +193,11 @@ function loadSeedData() {
     playbooks: raw.playbooks || DEFAULT_PLAYBOOKS.map((p) => ({ ...p, actions: { ...p.actions } })),
     users: raw.users || createDefaultUsers(),
     sessions: raw.sessions || [],
+    notifications: raw.notifications || [],
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, usersJson, sessionsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, usersJson, sessionsJson, notificationsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -260,6 +261,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     playbooks: playbooksJson ? JSON.parse(playbooksJson) : DEFAULT_PLAYBOOKS.map((p) => ({ ...p, actions: { ...p.actions } })),
     users: usersJson ? JSON.parse(usersJson) : createDefaultUsers(),
     sessions: sessionsJson ? JSON.parse(sessionsJson) : [],
+    notifications: notificationsJson ? JSON.parse(notificationsJson) : [],
   };
 }
 
@@ -343,6 +345,7 @@ async function createSqliteAdapter() {
       upsert.run('playbooks', JSON.stringify(store.playbooks || DEFAULT_PLAYBOOKS));
       upsert.run('users', JSON.stringify(store.users || createDefaultUsers()));
       upsert.run('sessions', JSON.stringify((store.sessions || []).slice(0, 100)));
+      upsert.run('notifications', JSON.stringify((store.notifications || []).slice(0, 100)));
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -372,6 +375,7 @@ async function createSqliteAdapter() {
       const playbooksRow = db.prepare("SELECT value_json FROM settings WHERE key = 'playbooks'").get();
       const usersRow = db.prepare("SELECT value_json FROM settings WHERE key = 'users'").get();
       const sessionsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
+      const notificationsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'notifications'").get();
       return mapRowsToStore({
         contacts,
         inquiries,
@@ -385,6 +389,7 @@ async function createSqliteAdapter() {
         playbooksJson: playbooksRow?.value_json,
         usersJson: usersRow?.value_json,
         sessionsJson: sessionsRow?.value_json,
+        notificationsJson: notificationsRow?.value_json,
       });
     },
     write: async (store) => write(store),
@@ -506,6 +511,10 @@ async function createPostgresAdapter(connectionString) {
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['sessions', JSON.stringify((store.sessions || []).slice(0, 100))]
       );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['notifications', JSON.stringify((store.notifications || []).slice(0, 100))]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -547,6 +556,7 @@ async function createPostgresAdapter(connectionString) {
         playbooksJson: settingsMap.playbooks,
         usersJson: settingsMap.users,
         sessionsJson: settingsMap.sessions,
+        notificationsJson: settingsMap.notifications,
       });
     },
     write,
@@ -595,5 +605,25 @@ export function recordWebhookLog(store, entry) {
   });
   if (store.webhookLogs.length > 25) {
     store.webhookLogs = store.webhookLogs.slice(0, 25);
+  }
+}
+
+export function pushNotification(store, entry) {
+  if (!Array.isArray(store.notifications)) store.notifications = [];
+  store.notifications.unshift({
+    id: crypto.randomUUID(),
+    type: entry.type || 'info',
+    severity: entry.severity || 'info',
+    title: entry.title,
+    body: entry.body || '',
+    inquiryId: entry.inquiryId || null,
+    assignee: entry.assignee || null,
+    audienceRoles: Array.isArray(entry.audienceRoles) ? entry.audienceRoles : null,
+    actor: entry.actor || 'system',
+    readByUserIds: [],
+    at: new Date().toISOString(),
+  });
+  if (store.notifications.length > 100) {
+    store.notifications = store.notifications.slice(0, 100);
   }
 }

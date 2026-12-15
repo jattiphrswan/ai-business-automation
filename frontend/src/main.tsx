@@ -55,6 +55,7 @@ import {
   Eye,
   EyeOff,
   Star,
+  Bell,
 } from 'lucide-react';
 import './styles/app.css';
 import {
@@ -65,7 +66,9 @@ import {
   computeAnalyticsSummary,
   computeAgentLeaderboard,
   findRelatedOpenTickets,
+  applyQuickViewPreset,
 } from './utils/flowpilot.ts';
+import type { QuickViewKey } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -457,6 +460,23 @@ function App() {
     breachedInquiries: [],
   });
   const [scanningSla, setScanningSla] = useState(false);
+  const [quickView, setQuickView] = useState<QuickViewKey>('all');
+  const [notifications, setNotifications] = useState<
+    {
+      id: string;
+      type: string;
+      severity: 'info' | 'warning' | 'urgent';
+      title: string;
+      body: string;
+      inquiryId: string | null;
+      assignee: string | null;
+      actor: string;
+      at: string;
+      read: boolean;
+    }[]
+  >([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
+  const [notifPanelOpen, setNotifPanelOpen] = useState(false);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
   const [activeTab, setActiveTab] = useState<
@@ -653,6 +673,10 @@ function App() {
     setAuditLogs([]);
     setManagedUsers([]);
     setTeamMembers([]);
+    setNotifications([]);
+    setUnreadNotifCount(0);
+    setNotifPanelOpen(false);
+    setQuickView('all');
     setWebhookInfo({ endpoint: '/api/webhooks/incoming', token: '', isMasked: true, recentLogs: [] });
     setSelectedIds([]);
     setExpandedId(null);
@@ -689,6 +713,7 @@ function App() {
         resSla,
         resTeam,
         resUsers,
+        resNotifications,
       ] = await Promise.all([
         fetch(`${API}/api/inquiries`, { headers }),
         fetch(`${API}/api/dashboard`, { headers }),
@@ -706,6 +731,7 @@ function App() {
         fetch(`${API}/api/sla/breaches`, { headers }),
         fetch(`${API}/api/team`, { headers }),
         hasPerm('manageUsers', activeUser) ? fetch(`${API}/api/users`, { headers }) : Promise.resolve(null),
+        fetch(`${API}/api/notifications`, { headers }),
       ]);
 
       if (resInquiries.status === 401 || resMetrics.status === 401) {
@@ -739,6 +765,11 @@ function App() {
       if (resSla.ok) setSlaSnapshot(await resSla.json());
       if (resTeam.ok) setTeamMembers(await resTeam.json());
       setManagedUsers(resUsers && resUsers.ok ? await resUsers.json() : []);
+      if (resNotifications && resNotifications.ok) {
+        const notifData = await resNotifications.json();
+        setNotifications(notifData.items || []);
+        setUnreadNotifCount(notifData.unreadCount || 0);
+      }
 
       if (resHealth.ok) {
         const healthData = await resHealth.json();
@@ -2053,19 +2084,56 @@ function App() {
     );
   }
 
+  async function handleMarkNotificationsRead(ids?: string[], all = false) {
+    try {
+      const res = await fetch(`${API}/api/notifications/read`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(all ? { all: true } : { ids: ids || [] }),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      setNotifications(data.items || []);
+      setUnreadNotifCount(data.unreadCount || 0);
+    } catch {
+      // ignore transient network errors on notification read ack
+    }
+  }
+
+  function handleOpenNotification(n: { id: string; inquiryId: string | null; read: boolean }) {
+    if (!n.read) void handleMarkNotificationsRead([n.id], false);
+    if (n.inquiryId) {
+      setActiveTab('inquiries');
+      setSelectedContactEmail(null);
+      setQuickView('all');
+      setExpandedId(n.inquiryId);
+      setNotifPanelOpen(false);
+    }
+  }
+
   // Filter & Search Logic
-  const displayedList = useMemo(
-    () =>
-      filterInquiriesList(inquiries, {
-        activeTab,
-        selectedContactEmail,
-        selectedStatus,
-        selectedCategory,
-        selectedOwner,
-        searchQuery,
-      }),
-    [inquiries, activeTab, selectedContactEmail, selectedStatus, selectedCategory, selectedOwner, searchQuery]
-  );
+  const displayedList = useMemo(() => {
+    const baseFiltered = filterInquiriesList(inquiries, {
+      activeTab,
+      selectedContactEmail,
+      selectedStatus,
+      selectedCategory,
+      selectedOwner,
+      searchQuery,
+    });
+    return applyQuickViewPreset(baseFiltered, quickView, currentUser?.name || '', rules);
+  }, [
+    inquiries,
+    activeTab,
+    selectedContactEmail,
+    selectedStatus,
+    selectedCategory,
+    selectedOwner,
+    searchQuery,
+    quickView,
+    currentUser?.name,
+    rules,
+  ]);
 
   // Analytics Computation
   const analyticsData = useMemo(() => computeAnalyticsSummary(inquiries, rules), [inquiries, rules]);
@@ -2761,6 +2829,57 @@ function App() {
                 <span>{currentUser.title || currentUser.role}</span>
               </div>
               <span className={`role-pill role-${currentUser.role}`}>{currentUser.role.toUpperCase()}</span>
+            </div>
+
+            {/* Real-time Operational Notification Bell */}
+            <div className="notif-wrapper">
+              <button
+                type="button"
+                className="btn-secondary notif-trigger"
+                aria-label="Operational Notifications"
+                onClick={() => setNotifPanelOpen((prev) => !prev)}
+              >
+                <Bell size={15} />
+                {unreadNotifCount > 0 && <span className="notif-badge">{unreadNotifCount}</span>}
+              </button>
+              {notifPanelOpen && (
+                <div className="notif-dropdown">
+                  <div className="notif-dropdown-head">
+                    <strong>Notifications ({unreadNotifCount} unread)</strong>
+                    {unreadNotifCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn-link-sm"
+                        onClick={() => void handleMarkNotificationsRead(undefined, true)}
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+                  {notifications.length === 0 ? (
+                    <p className="contact-info" style={{ padding: '12px 14px' }}>
+                      No operational alerts right now.
+                    </p>
+                  ) : (
+                    <div className="notif-list">
+                      {notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          className={`notif-item ${n.read ? 'read' : 'unread'} severity-${n.severity}`}
+                          onClick={() => handleOpenNotification(n)}
+                        >
+                          <div className="notif-item-top">
+                            <strong>{n.title}</strong>
+                            <span>{new Date(n.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                          </div>
+                          {n.body && <p>{n.body}</p>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {hasPerm('exportCsv') && (
@@ -4703,6 +4822,27 @@ function App() {
 
                 {activeTab !== 'approvals' && (
                   <div className="filter-chips">
+                    <div className="chip-group">
+                      <span className="chip-label">Quick View:</span>
+                      {(
+                        [
+                          { key: 'all', label: 'All' },
+                          { key: 'mine', label: 'Assigned to Me' },
+                          { key: 'sla_risk', label: 'SLA At Risk / Breached' },
+                          { key: 'unassigned', label: 'Unassigned' },
+                          { key: 'low_csat', label: 'Low CSAT ≤ 2★' },
+                        ] as { key: QuickViewKey; label: string }[]
+                      ).map((preset) => (
+                        <button
+                          key={preset.key}
+                          className={`chip ${quickView === preset.key ? 'active' : ''}`}
+                          onClick={() => setQuickView(preset.key)}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
                     <div className="chip-group">
                       <span className="chip-label">Category:</span>
                       {['all', 'billing', 'sales', 'support', 'account', 'general'].map((cat) => (

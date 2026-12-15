@@ -8,6 +8,7 @@ import {
   computeAnalyticsSummary,
   computeAgentLeaderboard,
   findRelatedOpenTickets,
+  applyQuickViewPreset,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -192,5 +193,17 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     const related = findRelatedOpenTickets(sampleInquiries[0], dupPool);
     assert.equal(related.length, 1);
     assert.equal(related[0].id, 'abcdef12-0000-0000-0000-000000000099');
+  });
+
+  it('filters tickets cleanly with Quick View presets', () => {
+    const withLowCsat: FlowInquiry[] = [
+      sampleInquiries[0],
+      sampleInquiries[1],
+      { ...sampleInquiries[2], csat: { rating: 2, ratedAt: '2026-12-08T12:00:00.000Z' } },
+    ];
+    assert.equal(applyQuickViewPreset(withLowCsat, 'mine', 'Sarah Chen (Billing)', rules, baseNow).length, 1);
+    assert.equal(applyQuickViewPreset(withLowCsat, 'unassigned', 'Sarah Chen (Billing)', rules, baseNow).length, 1);
+    assert.equal(applyQuickViewPreset(withLowCsat, 'sla_risk', 'Sarah Chen (Billing)', rules, baseNow).length, 2);
+    assert.equal(applyQuickViewPreset(withLowCsat, 'low_csat', 'Sarah Chen (Billing)', rules, baseNow).length, 1);
   });
 });
