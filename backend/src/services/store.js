@@ -231,10 +231,12 @@ function loadSeedData() {
     users: raw.users || createDefaultUsers(),
     sessions: raw.sessions || [],
     notifications: raw.notifications || [],
+    outboundWebhooks: raw.outboundWebhooks || [],
+    outboundWebhookLogs: raw.outboundWebhookLogs || [],
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, macrosJson, usersJson, sessionsJson, notificationsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, macrosJson, usersJson, sessionsJson, notificationsJson, outboundWebhooksJson, outboundWebhookLogsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -300,6 +302,8 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     users: usersJson ? JSON.parse(usersJson) : createDefaultUsers(),
     sessions: sessionsJson ? JSON.parse(sessionsJson) : [],
     notifications: notificationsJson ? JSON.parse(notificationsJson) : [],
+    outboundWebhooks: outboundWebhooksJson ? JSON.parse(outboundWebhooksJson) : [],
+    outboundWebhookLogs: outboundWebhookLogsJson ? JSON.parse(outboundWebhookLogsJson) : [],
   };
 }
 
@@ -385,6 +389,8 @@ async function createSqliteAdapter() {
       upsert.run('users', JSON.stringify(store.users || createDefaultUsers()));
       upsert.run('sessions', JSON.stringify((store.sessions || []).slice(0, 100)));
       upsert.run('notifications', JSON.stringify((store.notifications || []).slice(0, 100)));
+      upsert.run('outboundWebhooks', JSON.stringify((store.outboundWebhooks || []).slice(0, 30)));
+      upsert.run('outboundWebhookLogs', JSON.stringify((store.outboundWebhookLogs || []).slice(0, 30)));
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -416,6 +422,8 @@ async function createSqliteAdapter() {
       const usersRow = db.prepare("SELECT value_json FROM settings WHERE key = 'users'").get();
       const sessionsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
       const notificationsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'notifications'").get();
+      const outboundWebhooksRow = db.prepare("SELECT value_json FROM settings WHERE key = 'outboundWebhooks'").get();
+      const outboundWebhookLogsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'outboundWebhookLogs'").get();
       return mapRowsToStore({
         contacts,
         inquiries,
@@ -431,6 +439,8 @@ async function createSqliteAdapter() {
         usersJson: usersRow?.value_json,
         sessionsJson: sessionsRow?.value_json,
         notificationsJson: notificationsRow?.value_json,
+        outboundWebhooksJson: outboundWebhooksRow?.value_json,
+        outboundWebhookLogsJson: outboundWebhookLogsRow?.value_json,
       });
     },
     write: async (store) => write(store),
@@ -560,6 +570,14 @@ async function createPostgresAdapter(connectionString) {
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['notifications', JSON.stringify((store.notifications || []).slice(0, 100))]
       );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['outboundWebhooks', JSON.stringify((store.outboundWebhooks || []).slice(0, 30))]
+      );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['outboundWebhookLogs', JSON.stringify((store.outboundWebhookLogs || []).slice(0, 30))]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -603,6 +621,8 @@ async function createPostgresAdapter(connectionString) {
         usersJson: settingsMap.users,
         sessionsJson: settingsMap.sessions,
         notificationsJson: settingsMap.notifications,
+        outboundWebhooksJson: settingsMap.outboundWebhooks,
+        outboundWebhookLogsJson: settingsMap.outboundWebhookLogs,
       });
     },
     write,

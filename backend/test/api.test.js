@@ -1,6 +1,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -1276,5 +1277,89 @@ describe('FlowPilot Backend Integration Suite', () => {
     const deleted = await api(`/api/macros/${customMacro.id}`, 'DELETE', auth(managerToken));
     assert.equal(deleted.status, 200);
     assert.equal(deleted.data.some((m) => m.id === customMacro.id), false);
+  });
+
+  it('registers HMAC-signed outbound webhook subscriptions, verifies signatures, and logs event deliveries', async () => {
+    const received = [];
+    const receiver = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        received.push({
+          event: req.headers['x-flowpilot-event'],
+          signature: req.headers['x-flowpilot-signature'],
+          rawBody: body,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const hookPort = receiver.address().port;
+
+    try {
+      // Employee without manageWebhooks is denied
+      const denied = await api('/api/outbound-webhooks', 'POST', auth(sarahToken), {
+        name: 'Denied Hook',
+        url: `http://127.0.0.1:${hookPort}/events`,
+        events: ['inquiry.created'],
+      });
+      assert.equal(denied.status, 403);
+
+      const created = await api('/api/outbound-webhooks', 'POST', auth(managerToken), {
+        name: 'CRM Event Pipe',
+        url: `http://127.0.0.1:${hookPort}/events`,
+        events: ['inquiry.created', 'inquiry.sent'],
+      });
+      assert.equal(created.status, 201);
+      const subId = created.data.created.id;
+      const secret = created.data.created.signingSecret;
+      assert.match(secret, /^whsec_/);
+
+      // GET list must mask plaintext signingSecret
+      const listRes = await api('/api/outbound-webhooks', 'GET', auth(managerToken));
+      assert.equal(listRes.status, 200);
+      const listed = listRes.data.subscriptions.find((s) => s.id === subId);
+      assert.equal(listed.signingSecret, undefined);
+      assert.ok(listed.signingSecretPreview.includes('••••'));
+
+      // Send test ping and verify HMAC-SHA256 signature
+      const ping = await api(`/api/outbound-webhooks/${subId}/test`, 'POST', auth(managerToken));
+      assert.equal(ping.status, 200);
+      assert.equal(ping.data.delivery.ok, true);
+      assert.equal(ping.data.delivery.status, 200);
+      assert.equal(received.length, 1);
+      assert.equal(received[0].event, 'webhook.test');
+
+      const expectedSig = `sha256=${crypto.createHmac('sha256', secret).update(received[0].rawBody).digest('hex')}`;
+      assert.equal(received[0].signature, expectedSig);
+
+      // Trigger inquiry.created + inquiry.sent (but not inquiry.approved, which wasn't subscribed)
+      const ticket = await api('/api/inquiries', 'POST', auth(managerToken), {
+        name: 'Webhook Recipient',
+        email: 'hook-client@example.com',
+        subject: 'General webhook sync question',
+        message: 'Testing real outbound webhook lifecycle events.',
+      });
+      assert.equal(ticket.status, 201);
+      await api(`/api/approvals/${ticket.data.id}/approve`, 'POST', auth(managerToken));
+      await api(`/api/inquiries/${ticket.data.id}/send`, 'POST', auth(managerToken));
+
+      assert.equal(received.filter((r) => r.event === 'inquiry.created').length, 1);
+      assert.equal(received.filter((r) => r.event === 'inquiry.approved').length, 0);
+      assert.equal(received.filter((r) => r.event === 'inquiry.sent').length, 1);
+
+      // Pausing stops further deliveries
+      const paused = await api(`/api/outbound-webhooks/${subId}`, 'PATCH', auth(managerToken), { enabled: false });
+      assert.equal(paused.status, 200);
+      const del = await api(`/api/outbound-webhooks/${subId}`, 'DELETE', auth(managerToken));
+      assert.equal(del.status, 200);
+      assert.equal(del.data.some((s) => s.id === subId), false);
+    } finally {
+      await new Promise((resolve) => receiver.close(resolve));
+    }
   });
 });

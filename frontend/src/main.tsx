@@ -531,6 +531,54 @@ function App() {
   const [snippetMode, setSnippetMode] = useState<'curl' | 'fetch'>('curl');
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [outboundSubs, setOutboundSubs] = useState<
+    {
+      id: string;
+      name: string;
+      url: string;
+      events: string[];
+      enabled: boolean;
+      hasSigningSecret: boolean;
+      signingSecretPreview: string;
+      createdAt: string;
+    }[]
+  >([]);
+  const [outboundDeliveries, setOutboundDeliveries] = useState<
+    {
+      id: string;
+      subscriptionId: string;
+      subscriptionName: string;
+      url: string;
+      event: string;
+      status: number;
+      ok: boolean;
+      latencyMs: number;
+      error?: string;
+      at: string;
+    }[]
+  >([]);
+  const [availableOutboundEvents, setAvailableOutboundEvents] = useState<string[]>([
+    'inquiry.created',
+    'inquiry.approved',
+    'inquiry.sent',
+    'ticket.merged',
+    'csat.submitted',
+    'sla.breached',
+  ]);
+  const [newOutboundHook, setNewOutboundHook] = useState<{
+    name: string;
+    url: string;
+    signingSecret: string;
+    events: string[];
+  }>({
+    name: '',
+    url: '',
+    signingSecret: '',
+    events: ['inquiry.created', 'inquiry.sent'],
+  });
+  const [savingOutboundHook, setSavingOutboundHook] = useState(false);
+  const [revealedOutboundSecret, setRevealedOutboundSecret] = useState<string | null>(null);
+  const [testingOutboundId, setTestingOutboundId] = useState<string | null>(null);
 
   // Bulk batch selection state
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -745,6 +793,7 @@ function App() {
         resUsers,
         resNotifications,
         resMacros,
+        resOutboundWebhooks,
       ] = await Promise.all([
         fetch(`${API}/api/inquiries`, { headers }),
         fetch(`${API}/api/dashboard`, { headers }),
@@ -764,6 +813,9 @@ function App() {
         hasPerm('manageUsers', activeUser) ? fetch(`${API}/api/users`, { headers }) : Promise.resolve(null),
         fetch(`${API}/api/notifications`, { headers }),
         fetch(`${API}/api/macros`, { headers }),
+        hasPerm('manageWebhooks', activeUser) || hasPerm('viewAudit', activeUser)
+          ? fetch(`${API}/api/outbound-webhooks`, { headers })
+          : Promise.resolve(null),
       ]);
 
       if (resInquiries.status === 401 || resMetrics.status === 401) {
@@ -803,6 +855,12 @@ function App() {
         setUnreadNotifCount(notifData.unreadCount || 0);
       }
       if (resMacros && resMacros.ok) setMacros(await resMacros.json());
+      if (resOutboundWebhooks && resOutboundWebhooks.ok) {
+        const ob = await resOutboundWebhooks.json();
+        setOutboundSubs(ob.subscriptions || []);
+        setOutboundDeliveries(ob.recentDeliveries || []);
+        if (Array.isArray(ob.availableEvents)) setAvailableOutboundEvents(ob.availableEvents);
+      }
 
       if (resHealth.ok) {
         const healthData = await resHealth.json();
@@ -1654,6 +1712,88 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setTestingWebhook(false);
+    }
+  }
+
+  async function handleCreateOutboundWebhook(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hasPerm('manageWebhooks')) return;
+    setSavingOutboundHook(true);
+    setRevealedOutboundSecret(null);
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(newOutboundHook),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not register outbound webhook.');
+      setOutboundSubs(data.subscriptions || []);
+      if (data.created?.signingSecret) setRevealedOutboundSecret(data.created.signingSecret);
+      setNewOutboundHook({ name: '', url: '', signingSecret: '', events: ['inquiry.created', 'inquiry.sent'] });
+      setFeedback({ text: 'Outbound HMAC webhook subscription saved.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingOutboundHook(false);
+    }
+  }
+
+  async function handleToggleOutboundWebhook(id: string, enabled: boolean) {
+    if (!hasPerm('manageWebhooks')) return;
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update webhook.');
+      setOutboundSubs(data);
+      setFeedback({ text: `Outbound webhook ${enabled ? 'enabled' : 'paused'}.`, type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleDeleteOutboundWebhook(id: string) {
+    if (!hasPerm('manageWebhooks')) return;
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks/${id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not delete webhook.');
+      setOutboundSubs(data);
+      setFeedback({ text: 'Outbound webhook removed.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleTestOutboundWebhook(id: string) {
+    if (!hasPerm('manageWebhooks')) return;
+    setTestingOutboundId(id);
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks/${id}/test`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Test ping failed.');
+      setOutboundDeliveries(data.recentDeliveries || []);
+      setFeedback({
+        text: data.delivery?.ok
+          ? `Signed test event delivered (HTTP ${data.delivery.status}, ${data.delivery.latencyMs}ms).`
+          : `Test ping returned ${data.delivery?.error || 'error'}.`,
+        type: data.delivery?.ok ? 'success' : 'error',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setTestingOutboundId(null);
     }
   }
 
@@ -4681,6 +4821,171 @@ function App() {
                       </div>
                       {log.error && <p className="webhook-log-error">{log.error}</p>}
                       <pre className="webhook-payload-pre">{JSON.stringify(log.payload, null, 2)}</pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="webhook-logs-section" style={{ marginTop: 28, paddingTop: 20, borderTop: '1px solid var(--border)' }}>
+              <div className="rule-card-head">
+                <div className="draft-title">
+                  <Globe size={15} />
+                  <h3>Outbound Event Webhooks (HMAC-SHA256 Signed)</h3>
+                </div>
+                <span className="rule-value-pill">{outboundSubs.filter((s) => s.enabled).length} Active</span>
+              </div>
+              <p className="rule-desc">
+                Stream real-time FlowPilot lifecycle events to external services with verified <code>X-FlowPilot-Signature</code> headers.
+              </p>
+
+              {revealedOutboundSecret && (
+                <div className="kb-grounding-bar" style={{ justifyContent: 'space-between', marginTop: 10 }}>
+                  <span>
+                    One-time signing secret: <code>{revealedOutboundSecret}</code>
+                  </span>
+                  <button
+                    type="button"
+                    className="chip"
+                    onClick={() => void copyToClipboard('outbound-secret', revealedOutboundSecret)}
+                  >
+                    <Copy size={12} /> {copiedKey === 'outbound-secret' ? 'Copied' : 'Copy Secret'}
+                  </button>
+                </div>
+              )}
+
+              {hasPerm('manageWebhooks') && (
+                <form onSubmit={handleCreateOutboundWebhook} className="template-create-form">
+                  <div className="create-user-grid">
+                    <div className="form-group">
+                      <label htmlFor="ob-name">Subscriber Name</label>
+                      <input
+                        id="ob-name"
+                        required
+                        minLength={2}
+                        placeholder="e.g. CRM Sync Pipeline"
+                        value={newOutboundHook.name}
+                        onChange={(e) => setNewOutboundHook({ ...newOutboundHook, name: e.target.value })}
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="ob-url">Target Webhook URL</label>
+                      <input
+                        id="ob-url"
+                        type="url"
+                        required
+                        placeholder="https://hooks.example.com/flowpilot"
+                        value={newOutboundHook.url}
+                        onChange={(e) => setNewOutboundHook({ ...newOutboundHook, url: e.target.value })}
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="ob-secret">Signing Secret (optional)</label>
+                      <input
+                        id="ob-secret"
+                        placeholder="Auto-generates whsec_... if empty"
+                        value={newOutboundHook.signingSecret}
+                        onChange={(e) => setNewOutboundHook({ ...newOutboundHook, signingSecret: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="chip-group" style={{ marginTop: 10, flexWrap: 'wrap' }}>
+                    <span className="chip-label">Events:</span>
+                    {availableOutboundEvents.map((evt) => {
+                      const active = newOutboundHook.events.includes(evt);
+                      return (
+                        <button
+                          key={evt}
+                          type="button"
+                          className={`chip ${active ? 'active' : ''}`}
+                          onClick={() =>
+                            setNewOutboundHook((prev) => ({
+                              ...prev,
+                              events: active
+                                ? prev.events.filter((x) => x !== evt)
+                                : [...prev.events, evt],
+                            }))
+                          }
+                        >
+                          {evt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="kb-form-actions">
+                    <button
+                      type="submit"
+                      className="btn-primary rules-save-btn"
+                      disabled={savingOutboundHook || newOutboundHook.events.length === 0}
+                    >
+                      <Zap size={13} />
+                      <span>{savingOutboundHook ? 'Saving...' : 'Add Outbound Subscription'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="templates-list">
+                {outboundSubs.map((sub) => (
+                  <div className="template-row" key={sub.id}>
+                    <div className="template-row-main">
+                      <div className="template-row-head">
+                        <strong>{sub.name}</strong>
+                        <span className="tag engine">{sub.signingSecretPreview || 'unsigned'}</span>
+                        {!sub.enabled && <span className="status-chip rejected">Paused</span>}
+                      </div>
+                      <p>
+                        {sub.url} · Events: {sub.events.join(', ')}
+                      </p>
+                    </div>
+                    {hasPerm('manageWebhooks') && (
+                      <div className="rules-actions">
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          disabled={testingOutboundId === sub.id}
+                          onClick={() => void handleTestOutboundWebhook(sub.id)}
+                        >
+                          <Play size={13} />
+                          <span>{testingOutboundId === sub.id ? 'Pinging...' : 'Test Ping'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          onClick={() => void handleToggleOutboundWebhook(sub.id, !sub.enabled)}
+                        >
+                          <span>{sub.enabled ? 'Pause' : 'Enable'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          onClick={() => void handleDeleteOutboundWebhook(sub.id)}
+                        >
+                          <Trash2 size={13} />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {outboundDeliveries.length > 0 && (
+                <div className="webhook-log-list" style={{ marginTop: 14 }}>
+                  {outboundDeliveries.slice(0, 8).map((del) => (
+                    <div className="webhook-log-card" key={del.id}>
+                      <div className="webhook-log-top">
+                        <div className="webhook-log-badges">
+                          <span className={`status-chip ${del.ok ? 'sent' : 'rejected'}`}>
+                            HTTP {del.status || 'ERR'}
+                          </span>
+                          <span className="tag category">{del.event}</span>
+                          <span className="tag engine">{del.latencyMs}ms</span>
+                          <span className="time-ago">{del.subscriptionName}</span>
+                        </div>
+                        <span className="audit-time">{new Date(del.at).toLocaleString()}</span>
+                      </div>
+                      {del.error && <p className="webhook-log-error">{del.error}</p>}
                     </div>
                   ))}
                 </div>

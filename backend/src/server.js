@@ -19,7 +19,7 @@ import {
 } from './services/store.js';
 import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus, verifyMailerConnection, sendTestEmail } from './services/mailer.js';
-import { sendAlertNotification } from './services/alerts.js';
+import { sendAlertNotification, dispatchOutboundEventWebhooks } from './services/alerts.js';
 import { evaluatePlaybooks } from './services/playbooks.js';
 import {
   ROLE_DEFAULT_PERMISSIONS,
@@ -171,6 +171,26 @@ const macroSchema = z.object({
   assignTo: z.string().trim().max(80).optional().default(''),
   addNote: z.string().trim().max(500).optional().default(''),
   action: z.enum(['none', 'approve', 'send', 'send_and_archive', 'archive']).default('none'),
+});
+
+const OUTBOUND_WEBHOOK_EVENTS = [
+  'inquiry.created',
+  'inquiry.approved',
+  'inquiry.sent',
+  'ticket.merged',
+  'csat.submitted',
+  'sla.breached',
+];
+
+const outboundWebhookSchema = z.object({
+  name: z.string().trim().min(2, 'Subscription name is required').max(80),
+  url: z
+    .string()
+    .trim()
+    .url('Valid HTTP/HTTPS endpoint URL is required')
+    .refine((val) => /^https?:\/\//i.test(val), 'Endpoint URL must start with http:// or https://'),
+  events: z.array(z.enum(['inquiry.created', 'inquiry.approved', 'inquiry.sent', 'ticket.merged', 'csat.submitted', 'sla.breached'])).min(1, 'Select at least one event'),
+  signingSecret: z.string().trim().max(120).optional().default(''),
 });
 
 const bulkSchema = z.object({
@@ -841,6 +861,13 @@ app.post('/api/public/tickets/rate', wrap(async (req, res) => {
       status: `${inquiry.csat.rating}/5 ★ (${inquiry.status})`,
     });
   }
+  await dispatchOutboundEventWebhooks(store, 'csat.submitted', {
+    id: inquiry.id,
+    refId: inquiry.id.slice(0, 8),
+    rating: inquiry.csat.rating,
+    comment: inquiry.csat.comment,
+    subject: inquiry.subject,
+  });
 
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: 'portal' });
@@ -1568,6 +1595,12 @@ async function runAutoSlaMonitorSweep() {
         });
         alertDispatched = Boolean(result.sent);
       }
+      await dispatchOutboundEventWebhooks(store, 'sla.breached', {
+        breachedCount: newlyBreached.length,
+        atRiskCount: snapshot.atRiskCount,
+        oldestId: top.id,
+        oldestSubject: top.subject,
+      });
 
       logAudit(store, 'sla_auto_scan', 'sla-monitor', {
         breachedCount: snapshot.breachedCount,
@@ -1793,6 +1826,16 @@ async function ingestInquiry(store, data, source = 'ui') {
   } else if (alerts.notifyOnHighPriority && inquiry.classification.priority === 'high') {
     await fireRuleAlert(store, 'high_priority_inquiry', inquiry);
   }
+  await dispatchOutboundEventWebhooks(store, 'inquiry.created', {
+    id: inquiry.id,
+    refId: inquiry.id.slice(0, 8),
+    name: inquiry.name,
+    email: inquiry.email,
+    subject: inquiry.subject,
+    category: inquiry.classification.category,
+    priority: inquiry.classification.priority,
+    status: inquiry.status,
+  });
 
   return inquiry;
 }
@@ -2108,6 +2151,11 @@ app.post('/api/inquiries/:id/merge', wrap(async (req, res) => {
     actor: user.name,
     role: user.role,
   });
+  await dispatchOutboundEventWebhooks(store, 'ticket.merged', {
+    targetId: target.id,
+    sourceId: source.id,
+    subject: target.subject,
+  });
 
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
@@ -2382,6 +2430,15 @@ async function handleDecision(req, res, decision) {
   if (reason) inquiry.decisionReason = reason;
 
   logAudit(store, `draft_${decision}`, inquiry.id, { reason, actor: user.name, role: user.role });
+  if (decision === 'approved') {
+    await dispatchOutboundEventWebhooks(store, 'inquiry.approved', {
+      id: inquiry.id,
+      refId: inquiry.id.slice(0, 8),
+      subject: inquiry.subject,
+      category: inquiry.classification?.category,
+      actor: user.name,
+    });
+  }
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
@@ -2409,6 +2466,16 @@ async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = 
   });
   if (store && (store.alerts || DEFAULT_ALERTS).notifyOnDispatch) {
     await fireRuleAlert(store, 'response_dispatched', inquiry);
+  }
+  if (store) {
+    await dispatchOutboundEventWebhooks(store, 'inquiry.sent', {
+      id: inquiry.id,
+      refId: inquiry.id.slice(0, 8),
+      email: inquiry.email,
+      subject: inquiry.subject,
+      provider: delivery.provider,
+      messageId: delivery.messageId,
+    });
   }
   return delivery;
 }
@@ -2639,6 +2706,128 @@ app.post('/api/webhooks/rotate', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('webhooks_updated', { actor: user.name });
   res.json({ token: store.webhookSecret });
+}));
+
+function maskOutboundSubscription(sub) {
+  return {
+    id: sub.id,
+    name: sub.name,
+    url: sub.url,
+    events: sub.events || [],
+    enabled: Boolean(sub.enabled),
+    hasSigningSecret: Boolean(sub.signingSecret),
+    signingSecretPreview: sub.signingSecret ? maskToken(sub.signingSecret) : '',
+    createdAt: sub.createdAt,
+  };
+}
+
+app.get('/api/outbound-webhooks', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (!hasPermission(user, 'manageWebhooks') && !hasPermission(user, 'viewAudit')) {
+    return res.status(403).json({ error: 'Webhook or audit view permission is required.' });
+  }
+  res.json({
+    availableEvents: OUTBOUND_WEBHOOK_EVENTS,
+    subscriptions: (store.outboundWebhooks || []).map(maskOutboundSubscription),
+    recentDeliveries: store.outboundWebhookLogs || [],
+  });
+}));
+
+app.post('/api/outbound-webhooks', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required.')) return;
+
+  const parsed = outboundWebhookSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid webhook subscription', issues: parsed.error.flatten() });
+  }
+
+  const secret = parsed.data.signingSecret || `whsec_${crypto.randomBytes(16).toString('hex')}`;
+  const sub = {
+    id: `owh-${crypto.randomUUID().slice(0, 8)}`,
+    name: parsed.data.name,
+    url: parsed.data.url,
+    events: parsed.data.events,
+    signingSecret: secret,
+    enabled: true,
+    createdAt: new Date().toISOString(),
+  };
+  store.outboundWebhooks = [sub, ...(store.outboundWebhooks || [])].slice(0, 30);
+  logAudit(store, 'outbound_webhook_created', sub.id, {
+    name: sub.name,
+    url: sub.url,
+    events: sub.events,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
+  res.status(201).json({
+    created: { ...maskOutboundSubscription(sub), signingSecret: secret },
+    subscriptions: store.outboundWebhooks.map(maskOutboundSubscription),
+  });
+}));
+
+app.patch('/api/outbound-webhooks/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required.')) return;
+
+  const sub = (store.outboundWebhooks || []).find((s) => s.id === req.params.id);
+  if (!sub) return res.status(404).json({ error: 'Webhook subscription not found' });
+
+  if (typeof req.body?.enabled === 'boolean') sub.enabled = req.body.enabled;
+  logAudit(store, 'outbound_webhook_updated', sub.id, {
+    name: sub.name,
+    enabled: sub.enabled,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
+  res.json((store.outboundWebhooks || []).map(maskOutboundSubscription));
+}));
+
+app.delete('/api/outbound-webhooks/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required.')) return;
+
+  const exists = (store.outboundWebhooks || []).some((s) => s.id === req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Webhook subscription not found' });
+
+  store.outboundWebhooks = (store.outboundWebhooks || []).filter((s) => s.id !== req.params.id);
+  logAudit(store, 'outbound_webhook_deleted', req.params.id, { actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
+  res.json((store.outboundWebhooks || []).map(maskOutboundSubscription));
+}));
+
+app.post('/api/outbound-webhooks/:id/test', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required.')) return;
+
+  const sub = (store.outboundWebhooks || []).find((s) => s.id === req.params.id);
+  if (!sub) return res.status(404).json({ error: 'Webhook subscription not found' });
+
+  const deliveries = await dispatchOutboundEventWebhooks(
+    store,
+    'webhook.test',
+    { test: true, triggeredBy: user.name, message: 'FlowPilot outbound HMAC webhook verification ping' },
+    { targetId: sub.id, force: true },
+  );
+  const delivery = deliveries[0];
+  await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
+  res.json({ delivery, recentDeliveries: store.outboundWebhookLogs || [] });
 }));
 
 app.post('/api/webhooks/incoming', async (req, res, next) => {
