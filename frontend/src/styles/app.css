@@ -3247,6 +3247,21 @@ button, input, textarea, select {
   color: var(--text-muted);
 }
 
+.macro-runner-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  font-size: 0.82rem;
+  color: #0369a1;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

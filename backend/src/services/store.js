@@ -110,6 +110,42 @@ export const DEFAULT_KNOWLEDGE = [
   },
 ];
 
+export const DEFAULT_MACROS = [
+  {
+    id: 'macro-escalate-billing',
+    name: 'Escalate Billing Review',
+    description: 'Apply billing escalation draft, assign Sarah Chen (Billing), and log internal note.',
+    replyTemplate:
+      'Hi {{name}},\n\nI have escalated your request (#{{refId}} - "{{subject}}") to our Billing Lead for priority verification. We will follow up with a detailed update shortly.',
+    assignTo: 'Sarah Chen (Billing)',
+    addNote: 'Escalated to Billing Lead via Quick Macro.',
+    action: 'none',
+    hitCount: 0,
+  },
+  {
+    id: 'macro-verify-2fa',
+    name: 'Send Security Verification Steps',
+    description: 'Apply verification template, assign Tech Ops, and pre-approve reply.',
+    replyTemplate:
+      'Hi {{name}},\n\nTo complete your account recovery request (#{{refId}}), please verify your registered company domain and share any backup recovery code on file.',
+    assignTo: 'Marcus Vance (Tech Ops)',
+    addNote: 'Requested domain ownership & recovery code verification.',
+    action: 'approve',
+    hitCount: 0,
+  },
+  {
+    id: 'macro-resolve-close',
+    name: 'Approve, Dispatch & Archive',
+    description: 'Send resolution confirmation to customer and move ticket cleanly to Archive.',
+    replyTemplate:
+      'Hi {{name}},\n\nYour ticket (#{{refId}} - "{{subject}}") has been resolved. Reply anytime through the Customer Portal if you need further assistance!',
+    assignTo: '',
+    addNote: 'Resolved, dispatched, and archived via Quick Macro.',
+    action: 'send_and_archive',
+    hitCount: 0,
+  },
+];
+
 const TABLE_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS contacts (
     id TEXT PRIMARY KEY,
@@ -191,13 +227,14 @@ function loadSeedData() {
     webhookLogs: raw.webhookLogs || [],
     knowledge: raw.knowledge || [...DEFAULT_KNOWLEDGE],
     playbooks: raw.playbooks || DEFAULT_PLAYBOOKS.map((p) => ({ ...p, actions: { ...p.actions } })),
+    macros: raw.macros || DEFAULT_MACROS.map((m) => ({ ...m })),
     users: raw.users || createDefaultUsers(),
     sessions: raw.sessions || [],
     notifications: raw.notifications || [],
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, usersJson, sessionsJson, notificationsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, macrosJson, usersJson, sessionsJson, notificationsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -259,6 +296,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     templates: templatesJson ? JSON.parse(templatesJson) : [...DEFAULT_TEMPLATES],
     knowledge: knowledgeJson ? JSON.parse(knowledgeJson) : [...DEFAULT_KNOWLEDGE],
     playbooks: playbooksJson ? JSON.parse(playbooksJson) : DEFAULT_PLAYBOOKS.map((p) => ({ ...p, actions: { ...p.actions } })),
+    macros: macrosJson ? JSON.parse(macrosJson) : DEFAULT_MACROS.map((m) => ({ ...m })),
     users: usersJson ? JSON.parse(usersJson) : createDefaultUsers(),
     sessions: sessionsJson ? JSON.parse(sessionsJson) : [],
     notifications: notificationsJson ? JSON.parse(notificationsJson) : [],
@@ -343,6 +381,7 @@ async function createSqliteAdapter() {
       upsert.run('templates', JSON.stringify(store.templates || DEFAULT_TEMPLATES));
       upsert.run('knowledge', JSON.stringify(store.knowledge || DEFAULT_KNOWLEDGE));
       upsert.run('playbooks', JSON.stringify(store.playbooks || DEFAULT_PLAYBOOKS));
+      upsert.run('macros', JSON.stringify(store.macros || DEFAULT_MACROS));
       upsert.run('users', JSON.stringify(store.users || createDefaultUsers()));
       upsert.run('sessions', JSON.stringify((store.sessions || []).slice(0, 100)));
       upsert.run('notifications', JSON.stringify((store.notifications || []).slice(0, 100)));
@@ -373,6 +412,7 @@ async function createSqliteAdapter() {
       const templatesRow = db.prepare("SELECT value_json FROM settings WHERE key = 'templates'").get();
       const knowledgeRow = db.prepare("SELECT value_json FROM settings WHERE key = 'knowledge'").get();
       const playbooksRow = db.prepare("SELECT value_json FROM settings WHERE key = 'playbooks'").get();
+      const macrosRow = db.prepare("SELECT value_json FROM settings WHERE key = 'macros'").get();
       const usersRow = db.prepare("SELECT value_json FROM settings WHERE key = 'users'").get();
       const sessionsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'sessions'").get();
       const notificationsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'notifications'").get();
@@ -387,6 +427,7 @@ async function createSqliteAdapter() {
         templatesJson: templatesRow?.value_json,
         knowledgeJson: knowledgeRow?.value_json,
         playbooksJson: playbooksRow?.value_json,
+        macrosJson: macrosRow?.value_json,
         usersJson: usersRow?.value_json,
         sessionsJson: sessionsRow?.value_json,
         notificationsJson: notificationsRow?.value_json,
@@ -505,6 +546,10 @@ async function createPostgresAdapter(connectionString) {
       );
       await client.query(
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['macros', JSON.stringify(store.macros || DEFAULT_MACROS)]
+      );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['users', JSON.stringify(store.users || createDefaultUsers())]
       );
       await client.query(
@@ -554,6 +599,7 @@ async function createPostgresAdapter(connectionString) {
         templatesJson: settingsMap.templates,
         knowledgeJson: settingsMap.knowledge,
         playbooksJson: settingsMap.playbooks,
+        macrosJson: settingsMap.macros,
         usersJson: settingsMap.users,
         sessionsJson: settingsMap.sessions,
         notificationsJson: settingsMap.notifications,

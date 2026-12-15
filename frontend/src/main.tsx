@@ -433,6 +433,36 @@ function App() {
   const [kbSearch, setKbSearch] = useState('');
   const [playbooks, setPlaybooks] = useState<AutomationPlaybook[]>([]);
   const [savingPlaybook, setSavingPlaybook] = useState(false);
+  const [macros, setMacros] = useState<
+    {
+      id: string;
+      name: string;
+      description?: string;
+      replyTemplate?: string;
+      assignTo?: string;
+      addNote?: string;
+      action: 'none' | 'approve' | 'send' | 'send_and_archive' | 'archive';
+      hitCount?: number;
+    }[]
+  >([]);
+  const [savingMacro, setSavingMacro] = useState(false);
+  const [runningMacroFor, setRunningMacroFor] = useState<string | null>(null);
+  const [selectedMacroByTicket, setSelectedMacroByTicket] = useState<Record<string, string>>({});
+  const [newMacro, setNewMacro] = useState<{
+    name: string;
+    description: string;
+    replyTemplate: string;
+    assignTo: string;
+    addNote: string;
+    action: 'none' | 'approve' | 'send' | 'send_and_archive' | 'archive';
+  }>({
+    name: '',
+    description: '',
+    replyTemplate: '',
+    assignTo: '',
+    addNote: '',
+    action: 'none',
+  });
   const [newPlaybook, setNewPlaybook] = useState<{
     name: string;
     matchField: 'text' | 'category' | 'channel' | 'email_domain';
@@ -714,6 +744,7 @@ function App() {
         resTeam,
         resUsers,
         resNotifications,
+        resMacros,
       ] = await Promise.all([
         fetch(`${API}/api/inquiries`, { headers }),
         fetch(`${API}/api/dashboard`, { headers }),
@@ -732,6 +763,7 @@ function App() {
         fetch(`${API}/api/team`, { headers }),
         hasPerm('manageUsers', activeUser) ? fetch(`${API}/api/users`, { headers }) : Promise.resolve(null),
         fetch(`${API}/api/notifications`, { headers }),
+        fetch(`${API}/api/macros`, { headers }),
       ]);
 
       if (resInquiries.status === 401 || resMetrics.status === 401) {
@@ -770,6 +802,7 @@ function App() {
         setNotifications(notifData.items || []);
         setUnreadNotifCount(notifData.unreadCount || 0);
       }
+      if (resMacros && resMacros.ok) setMacros(await resMacros.json());
 
       if (resHealth.ok) {
         const healthData = await resHealth.json();
@@ -1909,6 +1942,67 @@ function App() {
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  // One-Click Support Macros CRUD & Execution
+  async function handleCreateMacro(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hasPerm('manageRules')) return;
+    setSavingMacro(true);
+    try {
+      const res = await fetch(`${API}/api/macros`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(newMacro),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not create macro.');
+      setMacros(data);
+      setNewMacro({ name: '', description: '', replyTemplate: '', assignTo: '', addNote: '', action: 'none' });
+      setFeedback({ text: 'One-click support macro saved.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingMacro(false);
+    }
+  }
+
+  async function handleDeleteMacro(id: string) {
+    if (!hasPerm('manageRules')) return;
+    try {
+      const res = await fetch(`${API}/api/macros/${id}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not delete macro.');
+      setMacros(data);
+      setFeedback({ text: 'Support macro deleted.', type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleRunMacro(inquiryId: string, macroId: string) {
+    if (!hasPerm('editDrafts') || !macroId) return;
+    setRunningMacroFor(inquiryId);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${inquiryId}/run-macro`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ macroId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not run support macro.');
+      setFeedback({ text: `Executed macro "${data.macro?.name || 'Action bundle'}" cleanly.`, type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRunningMacroFor(null);
     }
   }
 
@@ -4120,6 +4214,122 @@ function App() {
               <div className="rule-card full-span">
                 <div className="rule-card-head">
                   <div className="draft-title">
+                    <Play size={15} />
+                    <h3>One-Click Support Macros (Multi-Action Bundles)</h3>
+                  </div>
+                  <span className="rule-value-pill">{macros.length} Macros</span>
+                </div>
+                <p className="rule-desc">
+                  Bundle a draft response template, owner assignment, internal note, and status transition into a single click inside any open ticket.
+                </p>
+
+                {hasPerm('manageRules') && (
+                  <form onSubmit={handleCreateMacro} className="template-create-form">
+                    <div className="create-user-grid">
+                      <div className="form-group">
+                        <label htmlFor="macro-name">Macro Name</label>
+                        <input
+                          id="macro-name"
+                          required
+                          minLength={2}
+                          placeholder="e.g. Escalate SLA Refund"
+                          value={newMacro.name}
+                          onChange={(e) => setNewMacro({ ...newMacro, name: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="macro-assign">Reassign To (optional)</label>
+                        <select
+                          id="macro-assign"
+                          value={newMacro.assignTo}
+                          onChange={(e) => setNewMacro({ ...newMacro, assignTo: e.target.value })}
+                        >
+                          <option value="">Keep Current Owner</option>
+                          {teamOperatorNames.map((op) => (
+                            <option key={op} value={op}>
+                              {op}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="macro-action">Workflow Action</label>
+                        <select
+                          id="macro-action"
+                          value={newMacro.action}
+                          onChange={(e) =>
+                            setNewMacro({
+                              ...newMacro,
+                              action: e.target.value as typeof newMacro.action,
+                            })
+                          }
+                        >
+                          <option value="none">Update Draft / Owner / Note Only</option>
+                          <option value="approve">Approve Draft</option>
+                          <option value="send">Dispatch Email Immediately</option>
+                          <option value="send_and_archive">Dispatch &amp; Archive</option>
+                          <option value="archive">Archive Ticket</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="macro-note">Auto Internal Note (optional)</label>
+                        <input
+                          id="macro-note"
+                          placeholder="Internal log when macro runs"
+                          value={newMacro.addNote}
+                          onChange={(e) => setNewMacro({ ...newMacro, addNote: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <div className="form-group" style={{ marginTop: 10 }}>
+                      <label htmlFor="macro-template">Reply Draft Text (supports {'{{name}}'}, {'{{refId}}'}, {'{{subject}}'})</label>
+                      <textarea
+                        id="macro-template"
+                        rows={2}
+                        placeholder="Optional response text inserted into ticket draft..."
+                        value={newMacro.replyTemplate}
+                        onChange={(e) => setNewMacro({ ...newMacro, replyTemplate: e.target.value })}
+                      />
+                    </div>
+                    <div className="kb-form-actions">
+                      <button type="submit" className="btn-primary rules-save-btn" disabled={savingMacro}>
+                        <Play size={13} />
+                        <span>{savingMacro ? 'Saving...' : 'Create Support Macro'}</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="templates-list">
+                  {macros.map((m) => (
+                    <div className="template-row" key={m.id}>
+                      <div className="template-row-main">
+                        <div className="template-row-head">
+                          <strong>{m.name}</strong>
+                          <span className="tag category">{m.action.replaceAll('_', ' ')}</span>
+                          <span className="tag engine">{m.hitCount || 0} runs</span>
+                          {m.assignTo && <span className="tag">Assign: {m.assignTo}</span>}
+                        </div>
+                        <p>{m.description || m.replyTemplate || m.addNote || 'Multi-action automation bundle'}</p>
+                      </div>
+                      {hasPerm('manageRules') && (
+                        <button
+                          type="button"
+                          className="btn-edit-draft"
+                          onClick={() => void handleDeleteMacro(m.id)}
+                        >
+                          <Trash2 size={13} />
+                          <span>Delete</span>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rule-card full-span">
+                <div className="rule-card-head">
+                  <div className="draft-title">
                     <BookOpen size={15} />
                     <h3>Team Quick Response Templates</h3>
                   </div>
@@ -5358,6 +5568,43 @@ function App() {
                                           {mergingTargetId === item.id ? 'Merging...' : 'Merge into This Ticket'}
                                         </button>
                                       )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {hasPerm('editDrafts') && !item.archivedAt && macros.length > 0 && (
+                                  <div className="macro-runner-bar">
+                                    <div className="duplicate-merge-info">
+                                      <Play size={13} />
+                                      <span>Quick Macro:</span>
+                                    </div>
+                                    <div className="duplicate-merge-controls">
+                                      <select
+                                        aria-label={`Select macro for ${item.subject}`}
+                                        value={selectedMacroByTicket[item.id] || macros[0]?.id || ''}
+                                        onChange={(e) =>
+                                          setSelectedMacroByTicket((prev) => ({
+                                            ...prev,
+                                            [item.id]: e.target.value,
+                                          }))
+                                        }
+                                      >
+                                        {macros.map((m) => (
+                                          <option key={m.id} value={m.id}>
+                                            {m.name} ({m.action.replaceAll('_', ' ')})
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <button
+                                        type="button"
+                                        className="btn-secondary"
+                                        disabled={runningMacroFor === item.id}
+                                        onClick={() =>
+                                          void handleRunMacro(item.id, selectedMacroByTicket[item.id] || macros[0]?.id || '')
+                                        }
+                                      >
+                                        {runningMacroFor === item.id ? 'Running...' : 'Run Macro →'}
+                                      </button>
                                     </div>
                                   </div>
                                 )}

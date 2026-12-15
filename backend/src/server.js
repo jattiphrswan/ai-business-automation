@@ -164,6 +164,15 @@ const playbookSchema = z.object({
   }),
 });
 
+const macroSchema = z.object({
+  name: z.string().trim().min(2, 'Macro name is required').max(80),
+  description: z.string().trim().max(200).optional().default(''),
+  replyTemplate: z.string().trim().max(4000).optional().default(''),
+  assignTo: z.string().trim().max(80).optional().default(''),
+  addNote: z.string().trim().max(500).optional().default(''),
+  action: z.enum(['none', 'approve', 'send', 'send_and_archive', 'archive']).default('none'),
+});
+
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
   action: z.enum(['approve', 'send', 'assign', 'archive', 'restore']),
@@ -1226,6 +1235,60 @@ app.delete('/api/playbooks/:id', wrap(async (req, res) => {
   res.json(store.playbooks);
 }));
 
+// One-Click Support Action Macros
+app.get('/api/macros', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(auth.store.macros || []);
+}));
+
+app.post('/api/macros', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Creating support macros requires rules permission.')) {
+    return;
+  }
+
+  const parsed = macroSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid macro configuration', issues: parsed.error.flatten() });
+  }
+  const d = parsed.data;
+  if (!d.replyTemplate && !d.assignTo && !d.addNote && d.action === 'none') {
+    return res.status(400).json({ error: 'Macro must include at least one action (draft, assignment, note, or status).' });
+  }
+
+  const { store, user } = auth;
+  const created = {
+    id: `macro-${crypto.randomUUID().slice(0, 8)}`,
+    ...d,
+    hitCount: 0,
+  };
+  store.macros = [created, ...(store.macros || [])];
+  logAudit(store, 'macro_created', created.id, { name: created.name, actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.status(201).json(store.macros);
+}));
+
+app.delete('/api/macros/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Deleting support macros requires rules permission.')) {
+    return;
+  }
+
+  const { store, user } = auth;
+  const exists = (store.macros || []).some((m) => m.id === req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Macro not found' });
+
+  store.macros = (store.macros || []).filter((m) => m.id !== req.params.id);
+  logAudit(store, 'macro_deleted', req.params.id, { actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.macros);
+}));
+
 // Quick Response Templates Manager
 app.post('/api/templates', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2049,6 +2112,123 @@ app.post('/api/inquiries/:id/merge', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
   res.json({ target, source });
+}));
+
+function interpolateMacroText(text, inquiry) {
+  const vars = {
+    name: inquiry.name || 'Customer',
+    email: inquiry.email || '',
+    subject: inquiry.subject || '',
+    category: inquiry.classification?.category || 'general',
+    refid: inquiry.id.slice(0, 8),
+  };
+  return String(text || '').replace(/\{\{\s*(name|email|subject|category|refId)\s*\}\}/gi, (_m, k) => vars[k.toLowerCase()] ?? '');
+}
+
+app.post('/api/inquiries/:id/run-macro', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to execute macros.')) {
+    return;
+  }
+
+  const macroId = typeof req.body?.macroId === 'string' ? req.body.macroId.trim() : '';
+  if (!macroId) return res.status(400).json({ error: 'macroId is required.' });
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  const macro = (store.macros || []).find((m) => m.id === macroId);
+  if (!macro) return res.status(404).json({ error: 'Macro not found' });
+
+  // Validate all required permissions upfront before mutating
+  if (macro.assignTo && denyIfMissingPerm(user, 'assignTickets', res, 'This macro requires ticket assignment permission.')) {
+    return;
+  }
+  if (macro.action === 'approve' && denyIfMissingPerm(user, 'approveDrafts', res, 'This macro requires approval permission.')) {
+    return;
+  }
+  if (
+    (macro.action === 'send' || macro.action === 'send_and_archive') &&
+    denyIfMissingPerm(user, 'dispatchEmails', res, 'This macro requires email dispatch permission.')
+  ) {
+    return;
+  }
+  if (
+    (macro.action === 'send' || macro.action === 'send_and_archive') &&
+    inquiry.status === 'pending_approval' &&
+    denyIfMissingPerm(user, 'approveDrafts', res, 'Pending-approval tickets require approval permission to send via macro.')
+  ) {
+    return;
+  }
+  if (
+    (macro.action === 'archive' || macro.action === 'send_and_archive') &&
+    denyIfMissingPerm(user, 'archiveTickets', res, 'This macro requires archive permission.')
+  ) {
+    return;
+  }
+
+  const now = new Date().toISOString();
+  if (macro.replyTemplate) {
+    inquiry.draft = interpolateMacroText(macro.replyTemplate, inquiry);
+    inquiry.isEdited = true;
+  }
+  if (macro.assignTo) {
+    const prevAssignee = inquiry.assignee;
+    inquiry.assignee = macro.assignTo;
+    if (macro.assignTo !== prevAssignee && macro.assignTo !== user.name) {
+      pushNotification(store, {
+        type: 'ticket_assigned',
+        severity: 'info',
+        title: `Ticket assigned: ${inquiry.subject}`,
+        body: `#${inquiry.id.slice(0, 8)} assigned to ${macro.assignTo} via macro "${macro.name}"`,
+        inquiryId: inquiry.id,
+        assignee: macro.assignTo,
+        actor: user.name,
+      });
+    }
+  }
+  if (macro.addNote) {
+    if (!Array.isArray(inquiry.notes)) inquiry.notes = [];
+    inquiry.notes.push({
+      id: crypto.randomUUID(),
+      author: user.name,
+      role: user.role,
+      text: macro.addNote,
+      at: now,
+    });
+  }
+
+  if (macro.action === 'approve' && ['pending_approval', 'draft_ready', 'rejected'].includes(inquiry.status)) {
+    inquiry.status = 'approved';
+  } else if (macro.action === 'send' || macro.action === 'send_and_archive') {
+    await dispatchInquiry(inquiry, now, store, user.name);
+    if (macro.action === 'send_and_archive') {
+      inquiry.archivedAt = now;
+    }
+  } else if (macro.action === 'archive') {
+    inquiry.archivedAt = now;
+  }
+
+  inquiry.updatedAt = now;
+  macro.hitCount = (macro.hitCount || 0) + 1;
+
+  logAudit(store, 'macro_executed', inquiry.id, {
+    macroId: macro.id,
+    macroName: macro.name,
+    action: macro.action,
+    actor: user.name,
+    role: user.role,
+  });
+
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json({ inquiry, macro });
 }));
 
 function ensureInquiryThread(inquiry) {

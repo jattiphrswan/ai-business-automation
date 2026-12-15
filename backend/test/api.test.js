@@ -1217,4 +1217,64 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.ok(managerFeed.data.unreadCount >= 1);
     assert.ok(managerFeed.data.items.some((n) => n.inquiryId === marcusTicket.data.id));
   });
+
+  it('creates One-Click Support Macros, enforces granular RBAC on execution, and applies multi-action bundles atomically', async () => {
+    const initialMacros = await api('/api/macros', 'GET', auth(managerToken));
+    assert.equal(initialMacros.status, 200);
+    assert.ok(initialMacros.data.length >= 3);
+
+    // Employee without manageRules cannot create macros
+    const deniedCreate = await api('/api/macros', 'POST', auth(sarahToken), {
+      name: 'Unauthorized Macro',
+      addNote: 'Test',
+    });
+    assert.equal(deniedCreate.status, 403);
+
+    const created = await api('/api/macros', 'POST', auth(managerToken), {
+      name: 'Escalate & Approve VIP Check',
+      description: 'Interpolates customer name/ref, reassigns Marcus, adds audit note, and approves draft.',
+      replyTemplate: 'Hello {{name}}, reference #{{refId}} has been approved for {{subject}}.',
+      assignTo: 'Marcus Vance (Tech Ops)',
+      addNote: 'Macro verified and pre-approved by manager.',
+      action: 'approve',
+    });
+    assert.equal(created.status, 201);
+    const customMacro = created.data.find((m) => m.name === 'Escalate & Approve VIP Check');
+    assert.ok(customMacro);
+
+    const ticket = await api('/api/inquiries', 'POST', auth(sarahToken), {
+      name: 'Macro Customer',
+      email: 'macro@acme.io',
+      subject: 'Invoice Tax Exemption Update',
+      message: 'Please approve our VAT certificate update.',
+    });
+    assert.equal(ticket.status, 201);
+
+    // Sarah lacks assignTickets/approveDrafts so running a macro requiring both must fail cleanly with 403
+    const deniedRun = await api(`/api/inquiries/${ticket.data.id}/run-macro`, 'POST', auth(sarahToken), {
+      macroId: customMacro.id,
+    });
+    assert.equal(deniedRun.status, 403);
+
+    const executed = await api(`/api/inquiries/${ticket.data.id}/run-macro`, 'POST', auth(managerToken), {
+      macroId: customMacro.id,
+    });
+    assert.equal(executed.status, 200);
+    assert.equal(
+      executed.data.inquiry.draft,
+      `Hello Macro Customer, reference #${ticket.data.id.slice(0, 8)} has been approved for Invoice Tax Exemption Update.`,
+    );
+    assert.equal(executed.data.inquiry.assignee, 'Marcus Vance (Tech Ops)');
+    assert.equal(executed.data.inquiry.status, 'approved');
+    assert.ok(executed.data.inquiry.notes.some((n) => n.text.includes('Macro verified')));
+    assert.equal(executed.data.macro.hitCount, 1);
+
+    const macroAudit = await api('/api/audit?type=macro_executed', 'GET', auth(auditorToken));
+    assert.equal(macroAudit.status, 200);
+    assert.ok(macroAudit.data.some((a) => a.entityId === ticket.data.id));
+
+    const deleted = await api(`/api/macros/${customMacro.id}`, 'DELETE', auth(managerToken));
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.data.some((m) => m.id === customMacro.id), false);
+  });
 });
