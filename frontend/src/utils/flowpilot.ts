@@ -306,3 +306,19 @@ export function computeAgentLeaderboard(
 
   return { unassignedOpen, agents };
 }
+
+export function findRelatedOpenTickets<
+  T extends Pick<FlowInquiry, 'id' | 'email' | 'subject' | 'status' | 'archivedAt' | 'createdAt'>,
+>(target: T, allInquiries: T[]): T[] {
+  const emailLower = String(target.email || '').trim().toLowerCase();
+  if (!emailLower) return [];
+  return allInquiries
+    .filter(
+      (item) =>
+        item.id !== target.id &&
+        !item.archivedAt &&
+        item.email.trim().toLowerCase() === emailLower &&
+        item.status !== 'rejected',
+    )
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}

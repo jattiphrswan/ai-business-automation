@@ -1096,4 +1096,69 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(audit.status, 200);
     assert.ok(audit.data.length >= 1);
   });
+
+  it('merges duplicate customer tickets cleanly and redirects portal lookup to canonical thread', async () => {
+    const primary = await api('/api/public/inquiries', 'POST', {}, {
+      name: 'Duplicate Sender',
+      email: 'dup-merge@client.io',
+      subject: 'Primary webhook configuration issue',
+      message: 'Webhook verification returns 401 on production.',
+    });
+    assert.equal(primary.status, 201);
+
+    const duplicate = await api('/api/public/inquiries', 'POST', {}, {
+      name: 'Duplicate Sender',
+      email: 'dup-merge@client.io',
+      subject: 'Duplicate follow-up on webhook 401',
+      message: 'Also seeing HTTP 401 in staging environment.',
+    });
+    assert.equal(duplicate.status, 201);
+
+    // Self-merge and Auditor merge denied
+    const selfMerge = await api(`/api/inquiries/${primary.data.id}/merge`, 'POST', auth(managerToken), {
+      sourceId: primary.data.id,
+    });
+    assert.equal(selfMerge.status, 400);
+
+    const auditorMerge = await api(`/api/inquiries/${primary.data.id}/merge`, 'POST', auth(auditorToken), {
+      sourceId: duplicate.data.id,
+    });
+    assert.equal(auditorMerge.status, 403);
+
+    // Manager adds an internal note on duplicate ticket before merging
+    const dupNote = await api(`/api/inquiries/${duplicate.data.id}/notes`, 'POST', auth(managerToken), {
+      text: 'Staging secret rotated last night.',
+    });
+    assert.equal(dupNote.status, 201);
+
+    const merged = await api(`/api/inquiries/${primary.data.id}/merge`, 'POST', auth(managerToken), {
+      sourceId: duplicate.data.id,
+    });
+    assert.equal(merged.status, 200);
+    assert.equal(merged.data.target.thread.length, 2);
+    assert.match(merged.data.target.thread[1].body, /Merged #/);
+    assert.equal(merged.data.target.notes.length, 2);
+    assert.ok(merged.data.source.archivedAt);
+    assert.equal(merged.data.source.status, 'rejected');
+    assert.match(merged.data.source.decisionReason, /^Merged into #/);
+
+    // Second merge attempt on already archived duplicate must fail
+    const repeatMerge = await api(`/api/inquiries/${primary.data.id}/merge`, 'POST', auth(managerToken), {
+      sourceId: duplicate.data.id,
+    });
+    assert.equal(repeatMerge.status, 400);
+
+    // Portal lookup using duplicate refId transparently resolves to canonical target ticket without leaking notes
+    const portalFollow = await api(
+      `/api/public/tickets/lookup?email=${encodeURIComponent('dup-merge@client.io')}&ref=${duplicate.data.refId}`,
+    );
+    assert.equal(portalFollow.status, 200);
+    assert.equal(portalFollow.data.id, primary.data.id);
+    assert.equal(portalFollow.data.thread.length, 2);
+    assert.equal(portalFollow.data.notes, undefined);
+
+    const mergeAudit = await api('/api/audit?type=ticket_merged', 'GET', auth(auditorToken));
+    assert.equal(mergeAudit.status, 200);
+    assert.ok(mergeAudit.data.some((a) => a.entityId === primary.data.id));
+  });
 });

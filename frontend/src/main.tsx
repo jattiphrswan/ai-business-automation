@@ -64,6 +64,7 @@ import {
   filterInquiriesList,
   computeAnalyticsSummary,
   computeAgentLeaderboard,
+  findRelatedOpenTickets,
 } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
@@ -541,6 +542,8 @@ function App() {
   const [creatingUser, setCreatingUser] = useState(false);
   const [savingUserId, setSavingUserId] = useState<string | null>(null);
   const [rebalancingWorkload, setRebalancingWorkload] = useState(false);
+  const [mergeSourceByTarget, setMergeSourceByTarget] = useState<Record<string, string>>({});
+  const [mergingTargetId, setMergingTargetId] = useState<string | null>(null);
   const [newUserForm, setNewUserForm] = useState<{
     name: string;
     email: string;
@@ -1621,6 +1624,34 @@ function App() {
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleMergeTicket(targetId: string, sourceId: string) {
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Editing permission is required to merge tickets.', type: 'error' });
+      return;
+    }
+    if (!sourceId || sourceId === targetId) return;
+    setMergingTargetId(targetId);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${targetId}/merge`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ sourceId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not merge duplicate ticket.');
+      setSelectedIds((prev) => prev.filter((id) => id !== sourceId));
+      setFeedback({
+        text: `Merged duplicate #${sourceId.slice(0, 8)} into #${targetId.slice(0, 8)}.`,
+        type: 'success',
+      });
+      await fetchData(true);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setMergingTargetId(null);
     }
   }
 
@@ -4823,6 +4854,8 @@ function App() {
                   displayedList.map((item) => {
                     const isExpanded = expandedId === item.id;
                     const isEditingThisDraft = editingDraftId === item.id;
+                    const relatedOpen = findRelatedOpenTickets(item, inquiries);
+                    const selectedMergeSourceId = mergeSourceByTarget[item.id] || relatedOpen[0]?.id || '';
 
                     return (
                       <article
@@ -4890,6 +4923,15 @@ function App() {
                             <span className="notes-count-pill">
                               <StickyNote size={11} />
                               <span>{item.notes?.length} {item.notes?.length === 1 ? 'note' : 'notes'}</span>
+                            </span>
+                          )}
+                          {relatedOpen.length > 0 && !item.archivedAt && (
+                            <span
+                              className="duplicate-pill"
+                              title="Customer has other open tickets that can be merged"
+                            >
+                              <Copy size={11} />
+                              <span>{relatedOpen.length} related</span>
                             </span>
                           )}
                           {renderSlaBadge(item)}
@@ -5139,6 +5181,46 @@ function App() {
                                     )}
                                   </div>
                                 </div>
+
+                                {relatedOpen.length > 0 && !item.archivedAt && (
+                                  <div className="duplicate-merge-banner">
+                                    <div className="duplicate-merge-info">
+                                      <Copy size={14} />
+                                      <span>
+                                        Customer has <strong>{relatedOpen.length}</strong> other open ticket
+                                        {relatedOpen.length === 1 ? '' : 's'}
+                                      </span>
+                                    </div>
+                                    <div className="duplicate-merge-controls">
+                                      <select
+                                        aria-label={`Select duplicate ticket to merge into ${item.subject}`}
+                                        value={selectedMergeSourceId}
+                                        onChange={(e) =>
+                                          setMergeSourceByTarget((prev) => ({
+                                            ...prev,
+                                            [item.id]: e.target.value,
+                                          }))
+                                        }
+                                      >
+                                        {relatedOpen.map((rel) => (
+                                          <option key={rel.id} value={rel.id}>
+                                            #{rel.id.slice(0, 8)} · {rel.subject}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      {hasPerm('editDrafts') && (
+                                        <button
+                                          type="button"
+                                          className="btn-secondary"
+                                          disabled={mergingTargetId === item.id || !selectedMergeSourceId}
+                                          onClick={() => void handleMergeTicket(item.id, selectedMergeSourceId)}
+                                        >
+                                          {mergingTargetId === item.id ? 'Merging...' : 'Merge into This Ticket'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
 
                                 {(item.notes || []).length > 0 && (
                                   <div className="notes-thread">

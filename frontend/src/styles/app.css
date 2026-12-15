@@ -3083,6 +3083,56 @@ button, input, textarea, select {
   background: #f8fafc;
 }
 
+.duplicate-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: #ede9fe;
+  color: #5b21b6;
+  border: 1px solid #c4b5fd;
+}
+
+.duplicate-merge-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  font-size: 0.82rem;
+  color: #4c1d95;
+}
+
+.duplicate-merge-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.duplicate-merge-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.duplicate-merge-controls select {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #c4b5fd;
+  background: #ffffff;
+  font-size: 0.8rem;
+  max-width: 280px;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

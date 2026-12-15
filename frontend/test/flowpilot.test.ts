@@ -7,6 +7,7 @@ import {
   filterInquiriesList,
   computeAnalyticsSummary,
   computeAgentLeaderboard,
+  findRelatedOpenTickets,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -168,5 +169,28 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(marcus.avgCsat, 4);
     const priya = lb.agents.find((a) => a.name === 'Priya Patel (Support)')!;
     assert.equal(priya.totalHandled, 0);
+  });
+
+  it('finds related non-archived, non-rejected sibling tickets for the same customer', () => {
+    const dupPool: FlowInquiry[] = [
+      ...sampleInquiries,
+      {
+        ...sampleInquiries[0],
+        id: 'abcdef12-0000-0000-0000-000000000099',
+        subject: 'Follow-up Enterprise Seat Question',
+        createdAt: '2026-12-08T10:30:00.000Z',
+        status: 'draft_ready',
+      },
+      {
+        ...sampleInquiries[0],
+        id: 'abcdef12-0000-0000-0000-000000000098',
+        subject: 'Rejected Old Quote',
+        createdAt: '2026-12-08T07:00:00.000Z',
+        status: 'rejected',
+      },
+    ];
+    const related = findRelatedOpenTickets(sampleInquiries[0], dupPool);
+    assert.equal(related.length, 1);
+    assert.equal(related[0].id, 'abcdef12-0000-0000-0000-000000000099');
   });
 });

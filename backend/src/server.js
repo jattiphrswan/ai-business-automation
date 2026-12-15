@@ -705,13 +705,26 @@ function findTicketForPortal(store, email, ref) {
   const emailLower = String(email || '').trim().toLowerCase();
   const cleanRef = String(ref || '').replace(/^#/, '').trim().toLowerCase();
   if (!emailLower || !cleanRef) return null;
-  return (
+  let match =
     (store.inquiries || []).find(
       (item) =>
         item.email.toLowerCase() === emailLower &&
         (item.id.toLowerCase() === cleanRef || item.id.slice(0, 8).toLowerCase() === cleanRef)
-    ) || null
-  );
+    ) || null;
+
+  // Transparently follow merged duplicate tickets to their canonical thread
+  for (let hop = 0; hop < 3 && match; hop++) {
+    const mergedMatch = String(match.decisionReason || '').match(/^Merged into #[a-f0-9]+ \(([a-f0-9-]+)\)$/i);
+    const nextId = match.mergedIntoId || (mergedMatch ? mergedMatch[1] : null);
+    if (!nextId) break;
+    const canonical = (store.inquiries || []).find(
+      (item) => item.id === nextId && item.email.toLowerCase() === emailLower
+    );
+    if (!canonical || canonical.id === match.id) break;
+    match = canonical;
+  }
+
+  return match;
 }
 
 app.post('/api/public/inquiries', wrap(async (req, res) => {
@@ -1848,6 +1861,92 @@ app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
+}));
+
+// Merge a duplicate/related inquiry into a primary ticket
+app.post('/api/inquiries/:id/merge', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to merge tickets.')) {
+    return;
+  }
+
+  const sourceId = typeof req.body?.sourceId === 'string' ? req.body.sourceId.trim() : '';
+  if (!sourceId) {
+    return res.status(400).json({ error: 'sourceId is required.' });
+  }
+  if (sourceId === req.params.id) {
+    return res.status(400).json({ error: 'Cannot merge a ticket into itself.' });
+  }
+
+  const target = store.inquiries.find((item) => item.id === req.params.id);
+  const source = store.inquiries.find((item) => item.id === sourceId);
+  if (!target || !source) {
+    return res.status(404).json({ error: 'Target or source inquiry not found.' });
+  }
+  if (!canAccessInquiry(user, target) || !canAccessInquiry(user, source)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+  if (source.archivedAt) {
+    return res.status(400).json({ error: 'Source ticket is already archived or merged.' });
+  }
+
+  const now = new Date().toISOString();
+  const targetThread = ensureInquiryThread(target);
+  const sourceThread = ensureInquiryThread(source);
+  const existingThreadIds = new Set(targetThread.map((m) => m.id));
+  sourceThread.forEach((msg, index) => {
+    if (!existingThreadIds.has(msg.id)) {
+      targetThread.push({
+        ...msg,
+        body: index === 0 ? `[Merged #${source.id.slice(0, 8)}: ${source.subject}]\n${msg.body}` : msg.body,
+      });
+    }
+  });
+  targetThread.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  target.thread = targetThread;
+
+  const existingNotes = Array.isArray(target.notes) ? [...target.notes] : [];
+  const existingNoteIds = new Set(existingNotes.map((n) => n.id));
+  for (const note of source.notes || []) {
+    if (!existingNoteIds.has(note.id)) existingNotes.push(note);
+  }
+  existingNotes.push({
+    id: crypto.randomUUID(),
+    author: user.name,
+    role: user.role,
+    text: `Merged duplicate ticket #${source.id.slice(0, 8)} ("${source.subject}").`,
+    at: now,
+  });
+  target.notes = existingNotes;
+
+  if (source.slaDeadline && (!target.slaDeadline || Date.parse(source.slaDeadline) < Date.parse(target.slaDeadline))) {
+    target.slaDeadline = source.slaDeadline;
+    if (typeof source.slaTargetHours === 'number') target.slaTargetHours = source.slaTargetHours;
+  }
+  if (target.status === 'sent' || target.status === 'rejected') {
+    target.status = target.classification?.requiresApproval ? 'pending_approval' : 'draft_ready';
+  }
+  target.updatedAt = now;
+
+  source.status = 'rejected';
+  source.mergedIntoId = target.id;
+  source.decisionReason = `Merged into #${target.id.slice(0, 8)} (${target.id})`;
+  source.archivedAt = now;
+  source.updatedAt = now;
+
+  logAudit(store, 'ticket_merged', target.id, {
+    sourceId: source.id,
+    sourceRefId: source.id.slice(0, 8),
+    sourceSubject: source.subject,
+    actor: user.name,
+    role: user.role,
+  });
+
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json({ target, source });
 }));
 
 function ensureInquiryThread(inquiry) {
