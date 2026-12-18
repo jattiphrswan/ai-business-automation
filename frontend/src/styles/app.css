@@ -3262,6 +3262,81 @@ button, input, textarea, select {
   color: #0369a1;
 }
 
+/* Global Command Palette (Ctrl+K) */
+.kbd-hint {
+  font-family: inherit;
+  font-size: 0.68rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  color: var(--text-muted);
+}
+
+.cmd-palette-modal {
+  width: min(640px, 94vw);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.cmd-palette-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.cmd-palette-input-row input {
+  flex: 1;
+  border: none;
+  outline: none;
+  font-size: 0.94rem;
+  background: transparent;
+  color: var(--text);
+}
+
+.cmd-palette-list {
+  max-height: 380px;
+  overflow-y: auto;
+}
+
+.cmd-palette-row {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: #ffffff;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.cmd-palette-row.active,
+.cmd-palette-row:hover {
+  background: #eef2ff;
+}
+
+.cmd-palette-row strong {
+  display: block;
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
+.cmd-palette-row span {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

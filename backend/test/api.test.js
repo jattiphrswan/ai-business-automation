@@ -1362,4 +1362,53 @@ describe('FlowPilot Backend Integration Suite', () => {
       await new Promise((resolve) => receiver.close(resolve));
     }
   });
+
+  it('executes Support Macros in bulk with upfront RBAC validation and hit-count accounting', async () => {
+    const t1 = await api('/api/inquiries', 'POST', auth(sarahToken), {
+      name: 'Batch Macro One',
+      email: 'batch1@example.com',
+      subject: 'Question one',
+      message: 'Need quick confirmation on seat billing.',
+    });
+    const t2 = await api('/api/inquiries', 'POST', auth(sarahToken), {
+      name: 'Batch Macro Two',
+      email: 'batch2@example.com',
+      subject: 'Question two',
+      message: 'Need invoice copy for finance.',
+    });
+    assert.equal(t1.status, 201);
+    assert.equal(t2.status, 201);
+
+    // Default macro 'macro-escalate-billing' requires assignTickets; Sarah lacks it -> 403
+    const deniedBulk = await api('/api/inquiries/bulk', 'POST', auth(sarahToken), {
+      ids: [t1.data.id, t2.data.id],
+      action: 'macro',
+      macroId: 'macro-escalate-billing',
+    });
+    assert.equal(deniedBulk.status, 403);
+
+    const bulkMacro = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
+      ids: [t1.data.id, t2.data.id],
+      action: 'macro',
+      macroId: 'macro-verify-2fa',
+    });
+    assert.equal(bulkMacro.status, 200);
+    assert.equal(bulkMacro.data.processedCount, 2);
+
+    const listRes = await api('/api/inquiries', 'GET', auth(managerToken));
+    const u1 = listRes.data.find((x) => x.id === t1.data.id);
+    const u2 = listRes.data.find((x) => x.id === t2.data.id);
+    assert.equal(u1.status, 'approved');
+    assert.equal(u2.status, 'approved');
+    assert.equal(u1.assignee, 'Marcus Vance (Tech Ops)');
+    assert.match(u2.draft, /Batch Macro Two/);
+
+    const macrosRes = await api('/api/macros', 'GET', auth(managerToken));
+    const verifyMacro = macrosRes.data.find((m) => m.id === 'macro-verify-2fa');
+    assert.ok(verifyMacro.hitCount >= 2);
+
+    const bulkAudit = await api('/api/audit?type=bulk_macro_executed', 'GET', auth(auditorToken));
+    assert.equal(bulkAudit.status, 200);
+    assert.ok(bulkAudit.data.length >= 1);
+  });
 });

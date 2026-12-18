@@ -195,8 +195,9 @@ const outboundWebhookSchema = z.object({
 
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
-  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore']),
+  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore', 'macro']),
   assignee: z.string().trim().max(80).optional(),
+  macroId: z.string().trim().max(80).optional(),
 });
 
 const replySchema = z.object({
@@ -2173,54 +2174,36 @@ function interpolateMacroText(text, inquiry) {
   return String(text || '').replace(/\{\{\s*(name|email|subject|category|refId)\s*\}\}/gi, (_m, k) => vars[k.toLowerCase()] ?? '');
 }
 
-app.post('/api/inquiries/:id/run-macro', wrap(async (req, res) => {
-  const auth = await authenticate(req, res);
-  if (!auth) return;
-  const { store, user } = auth;
-  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to execute macros.')) {
-    return;
-  }
-
-  const macroId = typeof req.body?.macroId === 'string' ? req.body.macroId.trim() : '';
-  if (!macroId) return res.status(400).json({ error: 'macroId is required.' });
-
-  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
-  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
-  if (!canAccessInquiry(user, inquiry)) {
-    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
-  }
-
-  const macro = (store.macros || []).find((m) => m.id === macroId);
-  if (!macro) return res.status(404).json({ error: 'Macro not found' });
-
-  // Validate all required permissions upfront before mutating
+function validateMacroPermissions(user, macro, targetInquiries, res) {
   if (macro.assignTo && denyIfMissingPerm(user, 'assignTickets', res, 'This macro requires ticket assignment permission.')) {
-    return;
+    return false;
   }
   if (macro.action === 'approve' && denyIfMissingPerm(user, 'approveDrafts', res, 'This macro requires approval permission.')) {
-    return;
+    return false;
   }
   if (
     (macro.action === 'send' || macro.action === 'send_and_archive') &&
     denyIfMissingPerm(user, 'dispatchEmails', res, 'This macro requires email dispatch permission.')
   ) {
-    return;
+    return false;
   }
   if (
     (macro.action === 'send' || macro.action === 'send_and_archive') &&
-    inquiry.status === 'pending_approval' &&
+    targetInquiries.some((inq) => inq.status === 'pending_approval') &&
     denyIfMissingPerm(user, 'approveDrafts', res, 'Pending-approval tickets require approval permission to send via macro.')
   ) {
-    return;
+    return false;
   }
   if (
     (macro.action === 'archive' || macro.action === 'send_and_archive') &&
     denyIfMissingPerm(user, 'archiveTickets', res, 'This macro requires archive permission.')
   ) {
-    return;
+    return false;
   }
+  return true;
+}
 
-  const now = new Date().toISOString();
+async function applyMacroToInquiry(store, user, inquiry, macro, now) {
   if (macro.replyTemplate) {
     inquiry.draft = interpolateMacroText(macro.replyTemplate, inquiry);
     inquiry.isEdited = true;
@@ -2261,8 +2244,33 @@ app.post('/api/inquiries/:id/run-macro', wrap(async (req, res) => {
   } else if (macro.action === 'archive') {
     inquiry.archivedAt = now;
   }
-
   inquiry.updatedAt = now;
+}
+
+app.post('/api/inquiries/:id/run-macro', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to execute macros.')) {
+    return;
+  }
+
+  const macroId = typeof req.body?.macroId === 'string' ? req.body.macroId.trim() : '';
+  if (!macroId) return res.status(400).json({ error: 'macroId is required.' });
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  const macro = (store.macros || []).find((m) => m.id === macroId);
+  if (!macro) return res.status(404).json({ error: 'Macro not found' });
+
+  if (!validateMacroPermissions(user, macro, [inquiry], res)) return;
+
+  const now = new Date().toISOString();
+  await applyMacroToInquiry(store, user, inquiry, macro, now);
   macro.hitCount = (macro.hitCount || 0) + 1;
 
   logAudit(store, 'macro_executed', inquiry.id, {
@@ -2525,26 +2533,33 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid bulk request', issues: parsed.error.flatten() });
   }
 
-  const { ids, action, assignee = '' } = parsed.data;
+  const { ids, action, assignee = '', macroId = '' } = parsed.data;
   const bulkPermMap = {
     approve: 'approveDrafts',
     send: 'dispatchEmails',
     assign: 'assignTickets',
     archive: 'archiveTickets',
     restore: 'archiveTickets',
+    macro: 'editDrafts',
   };
   if (denyIfMissingPerm(user, bulkPermMap[action], res, `Missing permission (${bulkPermMap[action]}) for bulk ${action}.`)) {
     return;
   }
 
   const targetIds = new Set(ids);
+  const accessibleTargets = store.inquiries.filter((inq) => targetIds.has(inq.id) && canAccessInquiry(user, inq));
+  let selectedMacro = null;
+  if (action === 'macro') {
+    if (!macroId) return res.status(400).json({ error: 'macroId is required for bulk macro execution.' });
+    selectedMacro = (store.macros || []).find((m) => m.id === macroId);
+    if (!selectedMacro) return res.status(404).json({ error: 'Macro not found' });
+    if (!validateMacroPermissions(user, selectedMacro, accessibleTargets, res)) return;
+  }
+
   const now = new Date().toISOString();
   const updatedIds = [];
 
-  for (const inquiry of store.inquiries) {
-    if (!targetIds.has(inquiry.id)) continue;
-    if (!canAccessInquiry(user, inquiry)) continue;
-
+  for (const inquiry of accessibleTargets) {
     if (action === 'approve' && ['pending_approval', 'draft_ready'].includes(inquiry.status)) {
       inquiry.status = 'approved';
       inquiry.updatedAt = now;
@@ -2568,26 +2583,35 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       delete inquiry.archivedAt;
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
+    } else if (action === 'macro' && selectedMacro) {
+      await applyMacroToInquiry(store, user, inquiry, selectedMacro, now);
+      updatedIds.push(inquiry.id);
     }
   }
 
   if (updatedIds.length > 0) {
+    if (selectedMacro) {
+      selectedMacro.hitCount = (selectedMacro.hitCount || 0) + updatedIds.length;
+    }
     const auditMap = {
       approve: 'bulk_approved',
       send: 'bulk_sent',
       assign: 'bulk_assigned',
       archive: 'bulk_archived',
       restore: 'bulk_restored',
+      macro: 'bulk_macro_executed',
     };
     logAudit(store, auditMap[action], 'bulk-batch', {
       count: updatedIds.length,
       ids: updatedIds,
       ...(action === 'assign' ? { assignee: assignee || 'unassigned' } : {}),
+      ...(selectedMacro ? { macroId: selectedMacro.id, macroName: selectedMacro.name } : {}),
       actor: user.name,
       role: user.role,
     });
     await writeStore(store);
     broadcastSync('inquiries_updated', { actor: user.name });
+    if (selectedMacro) broadcastSync('settings_updated', { actor: user.name });
   }
 
   res.json({

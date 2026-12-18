@@ -9,6 +9,7 @@ import {
   computeAgentLeaderboard,
   findRelatedOpenTickets,
   applyQuickViewPreset,
+  buildCommandPaletteResults,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -205,5 +206,29 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(applyQuickViewPreset(withLowCsat, 'unassigned', 'Sarah Chen (Billing)', rules, baseNow).length, 1);
     assert.equal(applyQuickViewPreset(withLowCsat, 'sla_risk', 'Sarah Chen (Billing)', rules, baseNow).length, 2);
     assert.equal(applyQuickViewPreset(withLowCsat, 'low_csat', 'Sarah Chen (Billing)', rules, baseNow).length, 1);
+  });
+
+  it('builds RBAC-filtered Command Palette items and searches across inquiries and contacts', () => {
+    const restricted = buildCommandPaletteResults('', {
+      user: { role: 'employee', active: true, permissions: { editDrafts: true } },
+      inquiries: sampleInquiries,
+      contacts: [{ id: 'c1', name: 'Ada Lovelace', email: 'ada@analytical.io', tier: 'vip' }],
+    });
+    assert.equal(restricted.some((x) => x.tabTarget === 'users'), false);
+    assert.equal(restricted.some((x) => x.actionId === 'rebalance'), false);
+
+    const adminMatch = buildCommandPaletteResults('enterprise', {
+      user: { role: 'admin', active: true },
+      inquiries: sampleInquiries,
+      contacts: [{ id: 'c1', name: 'Ada Lovelace', email: 'ada@analytical.io', tier: 'vip' }],
+    });
+    assert.ok(adminMatch.some((x) => x.inquiryId === sampleInquiries[0].id));
+
+    const contactMatch = buildCommandPaletteResults('ada@analytical.io', {
+      user: { role: 'admin', active: true },
+      inquiries: sampleInquiries,
+      contacts: [{ id: 'c1', name: 'Ada Lovelace', email: 'ada@analytical.io', tier: 'vip' }],
+    });
+    assert.ok(contactMatch.some((x) => x.contactEmail === 'ada@analytical.io'));
   });
 });

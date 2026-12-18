@@ -350,3 +350,86 @@ export function applyQuickViewPreset<T extends FlowInquiry>(
   }
   return list;
 }
+
+export interface CommandPaletteItem {
+  id: string;
+  group: 'Navigation' | 'Quick Views' | 'Actions' | 'Inquiries' | 'Contacts';
+  title: string;
+  subtitle: string;
+  tabTarget?: string;
+  quickViewTarget?: QuickViewKey;
+  inquiryId?: string;
+  contactEmail?: string;
+  actionId?: 'rebalance' | 'sla_scan' | 'export_csv' | 'refresh' | 'logout';
+}
+
+export function buildCommandPaletteResults(
+  query: string,
+  opts: {
+    user: PermissionCheckUser | null;
+    inquiries: FlowInquiry[];
+    contacts?: { id: string; name: string; email: string; tier?: string }[];
+  },
+): CommandPaletteItem[] {
+  const perm = (key: PermissionKey) => hasPermissionForUser(opts.user, key);
+  const items: CommandPaletteItem[] = [
+    { id: 'nav-inquiries', group: 'Navigation', title: 'Go to Inbox / Activity Stream', subtitle: 'Active customer requests', tabTarget: 'inquiries' },
+    { id: 'nav-approvals', group: 'Navigation', title: 'Go to Approval Queue', subtitle: 'Pending manager review', tabTarget: 'approvals' },
+    { id: 'nav-archived', group: 'Navigation', title: 'Go to Archived Tickets', subtitle: 'Closed & merged threads', tabTarget: 'archived' },
+    { id: 'nav-knowledge', group: 'Navigation', title: 'Go to Knowledge Base', subtitle: 'Policy docs for AI grounding', tabTarget: 'knowledge' },
+    { id: 'nav-rules', group: 'Navigation', title: 'Go to Rules, Playbooks & Macros', subtitle: 'Automation & SLA thresholds', tabTarget: 'rules' },
+  ];
+
+  if (perm('viewContacts')) items.push({ id: 'nav-contacts', group: 'Navigation', title: 'Go to CRM Contacts', subtitle: 'Customer profiles & VIP tiers', tabTarget: 'contacts' });
+  if (perm('viewAnalytics')) items.push({ id: 'nav-analytics', group: 'Navigation', title: 'Go to Analytics & Leaderboard', subtitle: 'SLA, CSAT & team workload', tabTarget: 'analytics' });
+  if (perm('manageWebhooks') || perm('viewAudit')) items.push({ id: 'nav-webhooks', group: 'Navigation', title: 'Go to Webhooks & Integrations', subtitle: 'Inbound & HMAC outbound hooks', tabTarget: 'webhooks' });
+  if (perm('viewAudit')) items.push({ id: 'nav-audit', group: 'Navigation', title: 'Go to Audit Trail', subtitle: 'Security & compliance logs', tabTarget: 'audit' });
+  if (perm('manageUsers')) items.push({ id: 'nav-users', group: 'Navigation', title: 'Go to Team & Permissions', subtitle: 'Staff access & session control', tabTarget: 'users' });
+
+  items.push(
+    { id: 'qv-mine', group: 'Quick Views', title: 'Filter: Assigned to Me', subtitle: 'Show tickets owned by you', quickViewTarget: 'mine' },
+    { id: 'qv-sla', group: 'Quick Views', title: 'Filter: SLA At Risk / Breached', subtitle: 'Urgent approaching deadlines', quickViewTarget: 'sla_risk' },
+    { id: 'qv-unassigned', group: 'Quick Views', title: 'Filter: Unassigned Tickets', subtitle: 'Tickets awaiting owner', quickViewTarget: 'unassigned' },
+    { id: 'qv-csat', group: 'Quick Views', title: 'Filter: Low CSAT (<= 2★)', subtitle: 'Detractor follow-ups', quickViewTarget: 'low_csat' },
+  );
+
+  items.push({ id: 'act-refresh', group: 'Actions', title: 'Refresh Workspace Data', subtitle: 'Sync live tickets & metrics', actionId: 'refresh' });
+  if (perm('assignTickets') && perm('viewAllTickets')) {
+    items.push({ id: 'act-rebalance', group: 'Actions', title: 'Auto-Balance Unassigned Tickets', subtitle: 'Least-loaded team assignment', actionId: 'rebalance' });
+  }
+  if (perm('manageRules')) {
+    items.push({ id: 'act-sla', group: 'Actions', title: 'Run SLA Breach Scan', subtitle: 'Detect overdue deadlines now', actionId: 'sla_scan' });
+  }
+  if (perm('exportCsv')) {
+    items.push({ id: 'act-csv', group: 'Actions', title: 'Export Inquiries CSV', subtitle: 'Download scoped compliance CSV', actionId: 'export_csv' });
+  }
+  items.push({ id: 'act-logout', group: 'Actions', title: 'Sign Out', subtitle: 'End current staff session', actionId: 'logout' });
+
+  for (const inq of opts.inquiries.slice(0, 40)) {
+    items.push({
+      id: `inq-${inq.id}`,
+      group: 'Inquiries',
+      title: `#${inq.id.slice(0, 8)} · ${inq.subject}`,
+      subtitle: `${inq.name} (${inq.email}) · ${inq.status.replace('_', ' ')}`,
+      inquiryId: inq.id,
+    });
+  }
+
+  if (perm('viewContacts')) {
+    for (const c of (opts.contacts || []).slice(0, 25)) {
+      items.push({
+        id: `contact-${c.id}`,
+        group: 'Contacts',
+        title: `${c.name}${c.tier && c.tier !== 'standard' ? ` [${c.tier.toUpperCase()}]` : ''}`,
+        subtitle: `${c.email} · Open customer tickets`,
+        contactEmail: c.email,
+      });
+    }
+  }
+
+  const q = query.trim().toLowerCase();
+  if (!q) return items.slice(0, 14);
+  return items
+    .filter((item) => `${item.group} ${item.title} ${item.subtitle}`.toLowerCase().includes(q))
+    .slice(0, 14);
+}

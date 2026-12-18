@@ -67,8 +67,9 @@ import {
   computeAgentLeaderboard,
   findRelatedOpenTickets,
   applyQuickViewPreset,
+  buildCommandPaletteResults,
 } from './utils/flowpilot.ts';
-import type { QuickViewKey } from './utils/flowpilot.ts';
+import type { QuickViewKey, CommandPaletteItem } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -507,6 +508,9 @@ function App() {
   >([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
   const [notifPanelOpen, setNotifPanelOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState('');
+  const [paletteActiveIdx, setPaletteActiveIdx] = useState(0);
   const [metrics, setMetrics] = useState<Metrics>({ total: 0, pending: 0, approved: 0, sent: 0, contacts: 0 });
   const [form, setForm] = useState(initialForm);
   const [activeTab, setActiveTab] = useState<
@@ -905,6 +909,66 @@ function App() {
       cancelled = true;
     };
   }, []);
+
+  // Command Palette (Ctrl+K / Cmd+K)
+  useEffect(() => {
+    if (!currentUser) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        setPaletteQuery('');
+        setPaletteActiveIdx(0);
+      } else if (e.key === 'Escape') {
+        setPaletteOpen(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [currentUser]);
+
+  const paletteResults = useMemo(
+    () =>
+      buildCommandPaletteResults(paletteQuery, {
+        user: currentUser,
+        inquiries,
+        contacts,
+      }),
+    [paletteQuery, currentUser, inquiries, contacts],
+  );
+
+  function executePaletteItem(item: CommandPaletteItem) {
+    setPaletteOpen(false);
+    setPaletteQuery('');
+    if (item.tabTarget) {
+      setActiveTab(item.tabTarget as typeof activeTab);
+      setSelectedContactEmail(null);
+      return;
+    }
+    if (item.quickViewTarget) {
+      setActiveTab('inquiries');
+      setSelectedContactEmail(null);
+      setQuickView(item.quickViewTarget);
+      return;
+    }
+    if (item.inquiryId) {
+      setActiveTab('inquiries');
+      setSelectedContactEmail(null);
+      setQuickView('all');
+      setExpandedId(item.inquiryId);
+      return;
+    }
+    if (item.contactEmail) {
+      setActiveTab('inquiries');
+      setSelectedContactEmail(item.contactEmail);
+      return;
+    }
+    if (item.actionId === 'refresh') void fetchData(true);
+    else if (item.actionId === 'rebalance') void handleRebalanceUnassigned();
+    else if (item.actionId === 'sla_scan') void handleRunSlaScan();
+    else if (item.actionId === 'export_csv') handleExportCSV();
+    else if (item.actionId === 'logout') void handleLogout();
+  }
 
   // Real-time Server-Sent Events (SSE) multi-user sync
   useEffect(() => {
@@ -1600,13 +1664,17 @@ function App() {
     }
   }
 
-  async function handleBulkAction(action: 'approve' | 'send' | 'assign' | 'archive' | 'restore', assignee?: string) {
+  async function handleBulkAction(
+    action: 'approve' | 'send' | 'assign' | 'archive' | 'restore' | 'macro',
+    param?: string,
+  ) {
     const bulkPermMap: Record<typeof action, PermissionKey> = {
       approve: 'approveDrafts',
       send: 'dispatchEmails',
       assign: 'assignTickets',
       archive: 'archiveTickets',
       restore: 'archiveTickets',
+      macro: 'editDrafts',
     };
     if (!hasPerm(bulkPermMap[action])) {
       setFeedback({ text: `Your account does not have permission for bulk ${action}.`, type: 'error' });
@@ -1616,10 +1684,14 @@ function App() {
 
     setBulkLoading(true);
     try {
+      const payload: Record<string, unknown> = { ids: selectedIds, action };
+      if (action === 'macro') payload.macroId = param;
+      else if (param !== undefined) payload.assignee = param;
+
       const res = await fetch(`${API}/api/inquiries/bulk`, {
         method: 'POST',
         headers: authHeaders(undefined, true),
-        body: JSON.stringify({ ids: selectedIds, action, ...(assignee !== undefined ? { assignee } : {}) }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Bulk operation failed.');
@@ -1627,9 +1699,10 @@ function App() {
       const verbMap: Record<string, string> = {
         approve: 'approved',
         send: 'dispatched',
-        assign: assignee ? `assigned to ${assignee}` : 'unassigned',
+        assign: param ? `assigned to ${param}` : 'unassigned',
         archive: 'archived',
         restore: 'restored',
+        macro: 'updated via macro',
       };
       const verb = verbMap[action] || action;
       setFeedback({
@@ -3064,6 +3137,21 @@ function App() {
               </div>
               <span className={`role-pill role-${currentUser.role}`}>{currentUser.role.toUpperCase()}</span>
             </div>
+
+            <button
+              type="button"
+              className="btn-secondary cmd-palette-trigger"
+              onClick={() => {
+                setPaletteQuery('');
+                setPaletteActiveIdx(0);
+                setPaletteOpen(true);
+              }}
+              title="Quick Jump & Actions (Ctrl+K)"
+            >
+              <Search size={14} />
+              <span>Quick Jump</span>
+              <kbd className="kbd-hint">Ctrl+K</kbd>
+            </button>
 
             {/* Real-time Operational Notification Bell */}
             <div className="notif-wrapper">
@@ -5473,6 +5561,25 @@ function App() {
                                 {activeTab === 'archived' ? 'Restore Selected' : 'Archive Selected'}
                               </button>
                             )}
+                            {hasPerm('editDrafts') && macros.length > 0 && (
+                              <select
+                                className="bulk-assign-select"
+                                aria-label="Run macro on selected tickets"
+                                disabled={bulkLoading}
+                                value=""
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val) void handleBulkAction('macro', val);
+                                }}
+                              >
+                                <option value="">Run Macro on Selected...</option>
+                                {macros.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.name}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
                           </>
                         ) : (
                           <span className="bulk-locked">Admin or Manager permission required for batch actions</span>
@@ -6331,6 +6438,65 @@ function App() {
                   </button>
                 </div>
               </form>
+            </div>
+          </div>
+        )}
+
+        {/* Global Command Palette Modal (Ctrl+K / Cmd+K) */}
+        {paletteOpen && (
+          <div className="modal-backdrop" onClick={() => setPaletteOpen(false)}>
+            <div className="cmd-palette-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="cmd-palette-input-row">
+                <Search size={16} />
+                <input
+                  autoFocus
+                  type="text"
+                  placeholder="Jump to ticket #ref, contact, tab, Quick View, or action..."
+                  value={paletteQuery}
+                  onChange={(e) => {
+                    setPaletteQuery(e.target.value);
+                    setPaletteActiveIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setPaletteActiveIdx((i) => Math.min(i + 1, Math.max(0, paletteResults.length - 1)));
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setPaletteActiveIdx((i) => Math.max(i - 1, 0));
+                    } else if (e.key === 'Enter' && paletteResults[paletteActiveIdx]) {
+                      e.preventDefault();
+                      executePaletteItem(paletteResults[paletteActiveIdx]);
+                    }
+                  }}
+                />
+                <button type="button" className="chip" onClick={() => setPaletteOpen(false)}>
+                  ESC
+                </button>
+              </div>
+              <div className="cmd-palette-list">
+                {paletteResults.length === 0 ? (
+                  <p className="contact-info" style={{ padding: '16px 18px' }}>
+                    No matching commands, tickets, or contacts found.
+                  </p>
+                ) : (
+                  paletteResults.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`cmd-palette-row ${idx === paletteActiveIdx ? 'active' : ''}`}
+                      onMouseEnter={() => setPaletteActiveIdx(idx)}
+                      onClick={() => executePaletteItem(item)}
+                    >
+                      <div>
+                        <strong>{item.title}</strong>
+                        <span>{item.subtitle}</span>
+                      </div>
+                      <span className="tag category">{item.group}</span>
+                    </button>
+                  ))
+                )}
+              </div>
             </div>
           </div>
         )}
