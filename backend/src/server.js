@@ -237,8 +237,14 @@ const savedViewSchema = z.object({
   selectedStatus: z.string().trim().max(40).default('all'),
   selectedOwner: z.string().trim().max(80).default('all'),
   selectedTag: z.string().trim().max(40).default('all'),
-  quickView: z.enum(['all', 'mine', 'sla_risk', 'unassigned', 'low_csat']).default('all'),
+  quickView: z.enum(['all', 'mine', 'sla_risk', 'unassigned', 'low_csat', 'snoozed']).default('all'),
   searchQuery: z.string().trim().max(120).default(''),
+});
+
+const snoozeTicketSchema = z.object({
+  minutes: z.number().int().min(1).max(43200).optional(),
+  until: z.string().trim().optional(),
+  reason: z.string().trim().max(180).optional().default(''),
 });
 
 const loginSchema = z.object({
@@ -1730,6 +1736,38 @@ app.post('/api/alerts/test', wrap(async (req, res) => {
   res.json({ ok: true, status: result.status });
 }));
 
+function wakeDueSnoozedInquiries(store, nowMs = Date.now(), actor = 'Scheduled Monitor', filterFn = null) {
+  const wokenIds = [];
+  const nowIso = new Date(nowMs).toISOString();
+  for (const item of store.inquiries || []) {
+    if (filterFn && !filterFn(item)) continue;
+    if (item.archivedAt || !item.snooze?.until) continue;
+    const dueMs = Date.parse(item.snooze.until);
+    if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
+
+    const reason = item.snooze.reason || '';
+    delete item.snooze;
+    item.updatedAt = nowIso;
+    wokenIds.push(item.id);
+
+    logAudit(store, 'ticket_snooze_woken', item.id, {
+      reason,
+      actor,
+      role: 'system',
+    });
+    pushNotification(store, {
+      type: 'ticket_woken',
+      severity: 'info',
+      title: `Follow-up due: "${item.subject}"`,
+      body: reason ? `Snooze reason: ${reason}` : 'Snoozed follow-up timer expired — ticket returned to active queue.',
+      inquiryId: item.id,
+      assignee: item.assignee || null,
+      actor,
+    });
+  }
+  return { wokenCount: wokenIds.length, wokenIds };
+}
+
 // SLA Breach Detection & On-Demand Sweep
 function computeSlaSnapshot(store) {
   const rules = store.rules || DEFAULT_RULES;
@@ -1739,6 +1777,7 @@ function computeSlaSnapshot(store) {
 
   for (const item of store.inquiries) {
     if (item.archivedAt || item.status === 'sent' || item.status === 'rejected') continue;
+    if (item.snooze?.until && Date.parse(item.snooze.until) > nowMs) continue;
     const targetHours =
       item.slaTargetHours ||
       (item.classification?.priority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours);
@@ -1791,6 +1830,7 @@ async function runAutoSlaMonitorSweep() {
     if (rules.autoSlaMonitorEnabled === false) return;
 
     const nowMs = Date.now();
+    const { wokenCount } = wakeDueSnoozedInquiries(store, nowMs, 'Scheduled SLA Monitor');
     const snapshot = computeSlaSnapshot(store);
     slaMonitorState.lastRunAt = snapshot.checkedAt;
     slaMonitorState.lastBreachedCount = snapshot.breachedCount;
@@ -1840,8 +1880,10 @@ async function runAutoSlaMonitorSweep() {
         actor: 'Scheduled SLA Monitor',
         role: 'system',
       });
+    }
+    if (wokenCount > 0 || newlyBreached.length > 0) {
       await writeStore(store);
-      broadcastSync('settings_updated', { actor: 'sla-monitor' });
+      broadcastSync(wokenCount > 0 ? 'inquiries_updated' : 'settings_updated', { actor: 'sla-monitor' });
     }
   } catch (err) {
     console.warn('Scheduled SLA Monitor sweep failed:', err?.message || err);
@@ -1896,6 +1938,9 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
     return;
   }
 
+  const { wokenCount } = wakeDueSnoozedInquiries(store, Date.now(), user.name, (item) =>
+    hasPermission(user, 'viewAllTickets') ? true : canAccessInquiry(user, item)
+  );
   const scopedStore = hasPermission(user, 'viewAllTickets')
     ? store
     : { ...store, inquiries: store.inquiries.filter((item) => canAccessInquiry(user, item)) };
@@ -1923,9 +1968,9 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
     role: user.role,
   });
   await writeStore(store);
-  broadcastSync('settings_updated', { actor: user.name });
+  broadcastSync(wokenCount > 0 ? 'inquiries_updated' : 'settings_updated', { actor: user.name });
 
-  res.json({ ...snapshot, alertDispatched, ...(alertError ? { alertError } : {}) });
+  res.json({ ...snapshot, wokenCount, alertDispatched, ...(alertError ? { alertError } : {}) });
 }));
 
 // Shared Inquiry Intake Pipeline (UI + Webhooks)
@@ -2281,6 +2326,105 @@ app.patch('/api/inquiries/:id/tags', wrap(async (req, res) => {
   res.json(inquiry);
 }));
 
+app.post('/api/inquiries/:id/snooze', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to snooze tickets.')) {
+    return;
+  }
+
+  const parsed = snoozeTicketSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid snooze schedule', issues: parsed.error.flatten() });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+  if (inquiry.archivedAt) {
+    return res.status(400).json({ error: 'Archived tickets cannot be snoozed.' });
+  }
+
+  const nowMs = Date.now();
+  let untilMs = NaN;
+  if (typeof parsed.data.minutes === 'number') {
+    untilMs = nowMs + parsed.data.minutes * 60 * 1000;
+  } else if (parsed.data.until) {
+    untilMs = Date.parse(parsed.data.until);
+  }
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) {
+    return res.status(400).json({ error: 'Snooze time must be a valid future timestamp or duration in minutes.' });
+  }
+  if (untilMs - nowMs > 90 * 24 * 60 * 60 * 1000) {
+    return res.status(400).json({ error: 'Tickets can be snoozed for up to 90 days.' });
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  inquiry.snooze = {
+    until: new Date(untilMs).toISOString(),
+    reason: parsed.data.reason || '',
+    snoozedBy: user.name,
+    snoozedAt: nowIso,
+  };
+  inquiry.updatedAt = nowIso;
+
+  logAudit(store, 'ticket_snoozed', inquiry.id, {
+    until: inquiry.snooze.until,
+    reason: inquiry.snooze.reason,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json(inquiry);
+}));
+
+app.delete('/api/inquiries/:id/snooze', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to wake snoozed tickets.')) {
+    return;
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  if (inquiry.snooze) {
+    delete inquiry.snooze;
+    inquiry.updatedAt = new Date().toISOString();
+    logAudit(store, 'ticket_unsnoozed', inquiry.id, {
+      actor: user.name,
+      role: user.role,
+    });
+    await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
+  }
+  res.json(inquiry);
+}));
+
+app.post('/api/snooze/sweep', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Operator permission is required to wake due snoozed tickets.')) {
+    return;
+  }
+  const result = wakeDueSnoozedInquiries(store, Date.now(), user.name, (item) =>
+    hasPermission(user, 'viewAllTickets') ? true : canAccessInquiry(user, item)
+  );
+  if (result.wokenCount > 0) {
+    await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
+  }
+  res.json(result);
+}));
 // Regenerate Draft with Chosen Tone
 app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2436,6 +2580,7 @@ app.patch('/api/inquiries/:id/archive', wrap(async (req, res) => {
   const now = new Date().toISOString();
   if (shouldArchive) {
     inquiry.archivedAt = now;
+    delete inquiry.snooze;
   } else {
     delete inquiry.archivedAt;
   }
@@ -2733,6 +2878,7 @@ async function appendCustomerReply(store, inquiry, replyMessage, source = 'ui', 
   inquiry.slaTargetHours = slaTargetHours;
   inquiry.slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
   delete inquiry.archivedAt;
+  delete inquiry.snooze;
   inquiry.updatedAt = now;
 
   logAudit(store, 'customer_reply_received', inquiry.id, {
@@ -2853,6 +2999,7 @@ async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = 
   inquiry.delivery = { provider: delivery.provider, messageId: delivery.messageId };
   inquiry.status = 'sent';
   inquiry.sentAt = now;
+  delete inquiry.snooze;
   inquiry.updatedAt = now;
   thread.push({
     id: crypto.randomUUID(),

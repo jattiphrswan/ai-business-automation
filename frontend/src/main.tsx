@@ -71,6 +71,8 @@ import {
   scanSensitiveContent,
   collectUniqueTags,
   buildOperationsDigestMarkdown,
+  isTicketSnoozed,
+  formatSnoozeCountdown,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView } from './utils/flowpilot.ts';
 
@@ -215,6 +217,12 @@ interface Inquiry {
     ratedAt: string;
   };
   tags?: string[];
+  snooze?: {
+    until: string;
+    reason?: string;
+    snoozedBy?: string;
+    snoozedAt?: string;
+  } | null;
   archivedAt?: string;
   sentAt?: string;
   createdAt: string;
@@ -710,6 +718,8 @@ function App() {
   const [selectedTag, setSelectedTag] = useState<string>('all');
   const [tagInputById, setTagInputById] = useState<Record<string, string>>({});
   const [savingTagsId, setSavingTagsId] = useState<string | null>(null);
+  const [snoozingId, setSnoozingId] = useState<string | null>(null);
+  const [snoozeReasonById, setSnoozeReasonById] = useState<Record<string, string>>({});
   const [bulkTagInput, setBulkTagInput] = useState<string>('');
   const [savedViews, setSavedViews] = useState<SavedInboxView[]>([]);
   const [newViewName, setNewViewName] = useState('');
@@ -2540,6 +2550,50 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingTagsId(null);
+    }
+  }
+
+  async function handleSnoozeTicket(id: string, minutes: number) {
+    if (!hasPerm('editDrafts')) return;
+    setSnoozingId(id);
+    try {
+      const reason = (snoozeReasonById[id] || '').trim();
+      const res = await fetch(`${API}/api/inquiries/${id}/snooze`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ minutes, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not snooze ticket.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+      setSnoozeReasonById((prev) => ({ ...prev, [id]: '' }));
+      setFeedback({
+        text: `Ticket snoozed for ${minutes >= 60 ? `${Math.round(minutes / 60)}h` : `${minutes}m`}.`,
+        type: 'success',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSnoozingId(null);
+    }
+  }
+
+  async function handleWakeTicket(id: string) {
+    if (!hasPerm('editDrafts')) return;
+    setSnoozingId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/snooze`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not wake snoozed ticket.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+      setFeedback({ text: 'Ticket woken and returned to active triage.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSnoozingId(null);
     }
   }
 
@@ -5840,6 +5894,7 @@ function App() {
                           { key: 'sla_risk', label: 'SLA At Risk / Breached' },
                           { key: 'unassigned', label: 'Unassigned' },
                           { key: 'low_csat', label: 'Low CSAT ≤ 2★' },
+                          { key: 'snoozed', label: 'Snoozed' },
                         ] as { key: QuickViewKey; label: string }[]
                       ).map((preset) => (
                         <button
@@ -6212,6 +6267,19 @@ function App() {
                             );
                           })()}
                           {renderSlaBadge(item)}
+                          {isTicketSnoozed(item) && item.snooze?.until && (
+                            <span
+                              className="snooze-pill"
+                              title={
+                                item.snooze.reason
+                                  ? `Snoozed until ${new Date(item.snooze.until).toLocaleString()} — ${item.snooze.reason}`
+                                  : `Snoozed until ${new Date(item.snooze.until).toLocaleString()}`
+                              }
+                            >
+                              <Clock size={11} />
+                              <span>Snoozed {formatSnoozeCountdown(item.snooze.until)}</span>
+                            </span>
+                          )}
                           <span className="time-ago">
                             {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
@@ -6682,6 +6750,61 @@ function App() {
                                     </div>
                                   )}
                                 </div>
+
+                                {!item.archivedAt && hasPerm('editDrafts') && (
+                                  <div className="ticket-snooze-bar">
+                                    {isTicketSnoozed(item) && item.snooze?.until ? (
+                                      <div className="snooze-active-row">
+                                        <div className="snooze-active-info">
+                                          <Clock size={13} />
+                                          <span>
+                                            Snoozed until{' '}
+                                            <strong>{new Date(item.snooze.until).toLocaleString()}</strong>
+                                            {item.snooze.reason ? ` — ${item.snooze.reason}` : ''}
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="btn-secondary"
+                                          disabled={snoozingId === item.id}
+                                          onClick={() => void handleWakeTicket(item.id)}
+                                        >
+                                          <BellRing size={12} />
+                                          <span>{snoozingId === item.id ? 'Waking...' : 'Wake Up Now'}</span>
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="snooze-controls-row">
+                                        <input
+                                          type="text"
+                                          placeholder="Snooze follow-up reason (optional)..."
+                                          value={snoozeReasonById[item.id] || ''}
+                                          onChange={(e) =>
+                                            setSnoozeReasonById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                          }
+                                        />
+                                        <div className="snooze-preset-btns">
+                                          {[
+                                            { label: '1h', minutes: 60 },
+                                            { label: '4h', minutes: 240 },
+                                            { label: '24h', minutes: 1440 },
+                                          ].map((opt) => (
+                                            <button
+                                              key={opt.label}
+                                              type="button"
+                                              className="btn-secondary"
+                                              disabled={snoozingId === item.id}
+                                              onClick={() => void handleSnoozeTicket(item.id, opt.minutes)}
+                                            >
+                                              <Clock size={12} />
+                                              <span>{opt.label}</span>
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           )}

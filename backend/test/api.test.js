@@ -1657,4 +1657,62 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(sarahDelete.status, 200);
     assert.equal(sarahDelete.data.length, 0);
   });
+
+  it('snoozes tickets with RBAC enforcement, wakes due snoozes with notification, and supports early unsnooze', async () => {
+    const tSarah = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Snooze Customer',
+      email: 'snooze.customer@example.com',
+      subject: 'Invoice refund verification pending bank',
+      message: 'Please hold while I confirm the wire trace ID with my bank.',
+      channel: 'email',
+    });
+    assert.equal(tSarah.status, 201);
+    assert.equal(tSarah.data.assignee, 'Sarah Chen (Billing)');
+
+    // Auditor lacks editDrafts and Marcus lacks access to Sarah's ticket
+    const auditorDeny = await api(`/api/inquiries/${tSarah.data.id}/snooze`, 'POST', auth(auditorToken), {
+      minutes: 60,
+    });
+    assert.equal(auditorDeny.status, 403);
+
+    const marcusDeny = await api(`/api/inquiries/${tSarah.data.id}/snooze`, 'POST', auth(marcusToken), {
+      minutes: 60,
+    });
+    assert.equal(marcusDeny.status, 403);
+
+    // Sarah snoozes for 60 minutes with a reason
+    const snoozed = await api(`/api/inquiries/${tSarah.data.id}/snooze`, 'POST', auth(sarahToken), {
+      minutes: 60,
+      reason: 'Waiting on bank trace ID',
+    });
+    assert.equal(snoozed.status, 200);
+    assert.equal(snoozed.data.snooze?.reason, 'Waiting on bank trace ID');
+    assert.ok(Date.parse(snoozed.data.snooze?.until) > Date.now());
+
+    // Early manual wakeup clears snooze
+    const unsnoozed = await api(`/api/inquiries/${tSarah.data.id}/snooze`, 'DELETE', auth(sarahToken));
+    assert.equal(unsnoozed.status, 200);
+    assert.equal(unsnoozed.data.snooze, undefined);
+
+    // Snooze for a short future timestamp, wait briefly, then run sweep wakeup
+    const dueSnooze = await api(`/api/inquiries/${tSarah.data.id}/snooze`, 'POST', auth(sarahToken), {
+      until: new Date(Date.now() + 90).toISOString(),
+      reason: 'Follow-up timer check',
+    });
+    assert.equal(dueSnooze.status, 200);
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const sweep = await api('/api/snooze/sweep', 'POST', auth(sarahToken), {});
+    assert.equal(sweep.status, 200);
+    assert.ok(sweep.data.wokenCount >= 1);
+    assert.equal(sweep.data.wokenIds.includes(tSarah.data.id), true);
+
+    const notifs = await api('/api/notifications', 'GET', auth(sarahToken));
+    assert.equal(notifs.status, 200);
+    assert.equal(
+      notifs.data.items.some((n) => n.type === 'ticket_woken' && n.inquiryId === tSarah.data.id),
+      true,
+    );
+  });
 });

@@ -3437,6 +3437,57 @@ button, input, textarea, select {
   border-bottom: none;
 }
 
+.snooze-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(99, 102, 241, 0.14);
+  color: #4f46e5;
+  border: 1px solid rgba(99, 102, 241, 0.3);
+}
+
+.ticket-snooze-bar {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.snooze-active-row,
+.snooze-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.snooze-active-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: #4f46e5;
+}
+
+.snooze-controls-row input {
+  flex: 1;
+  min-width: 190px;
+  padding: 6px 10px;
+  font-size: 0.82rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.snooze-preset-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

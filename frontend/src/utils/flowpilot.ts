@@ -41,6 +41,12 @@ export interface FlowInquiry {
     ratedAt: string;
   };
   tags?: string[];
+  snooze?: {
+    until: string;
+    reason?: string;
+    snoozedBy?: string;
+    snoozedAt?: string;
+  } | null;
   createdAt: string;
   classification: {
     category: string;
@@ -381,7 +387,24 @@ export function findRelatedOpenTickets<
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
-export type QuickViewKey = 'all' | 'mine' | 'sla_risk' | 'unassigned' | 'low_csat';
+export type QuickViewKey = 'all' | 'mine' | 'sla_risk' | 'unassigned' | 'low_csat' | 'snoozed';
+
+export function isTicketSnoozed(item: Pick<FlowInquiry, 'snooze'>, nowMs = Date.now()): boolean {
+  if (!item.snooze?.until) return false;
+  const dueMs = Date.parse(item.snooze.until);
+  return Number.isFinite(dueMs) && dueMs > nowMs;
+}
+
+export function formatSnoozeCountdown(untilIso: string, nowMs = Date.now()): string {
+  const diffMs = Date.parse(untilIso) - nowMs;
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return 'Due now';
+  const mins = Math.ceil(diffMs / 60000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.ceil(diffMs / (3600 * 1000));
+  if (hrs < 48) return `${hrs}h`;
+  const days = Math.ceil(diffMs / (24 * 3600 * 1000));
+  return `${days}d`;
+}
 
 export function applyQuickViewPreset<T extends FlowInquiry>(
   list: T[],
@@ -400,8 +423,12 @@ export function applyQuickViewPreset<T extends FlowInquiry>(
   if (preset === 'low_csat') {
     return list.filter((item) => typeof item.csat?.rating === 'number' && item.csat.rating <= 2);
   }
+  if (preset === 'snoozed') {
+    return list.filter((item) => isTicketSnoozed(item, nowMs));
+  }
   if (preset === 'sla_risk') {
     return list.filter((item) => {
+      if (isTicketSnoozed(item, nowMs)) return false;
       const state = computeSlaBadge(item, rules, nowMs).state;
       return state === 'breached' || state === 'at-risk';
     });
@@ -474,6 +501,7 @@ export function buildCommandPaletteResults(
     { id: 'qv-sla', group: 'Quick Views', title: 'Filter: SLA At Risk / Breached', subtitle: 'Urgent approaching deadlines', quickViewTarget: 'sla_risk' },
     { id: 'qv-unassigned', group: 'Quick Views', title: 'Filter: Unassigned Tickets', subtitle: 'Tickets awaiting owner', quickViewTarget: 'unassigned' },
     { id: 'qv-csat', group: 'Quick Views', title: 'Filter: Low CSAT (<= 2★)', subtitle: 'Detractor follow-ups', quickViewTarget: 'low_csat' },
+    { id: 'qv-snoozed', group: 'Quick Views', title: 'Filter: Snoozed Reminders', subtitle: 'Tickets paused for scheduled follow-up', quickViewTarget: 'snoozed' },
   );
 
   items.push({ id: 'act-refresh', group: 'Actions', title: 'Refresh Workspace Data', subtitle: 'Sync live tickets & metrics', actionId: 'refresh' });

@@ -14,6 +14,8 @@ import {
   redactSensitiveContent,
   collectUniqueTags,
   buildOperationsDigestMarkdown,
+  isTicketSnoozed,
+  formatSnoozeCountdown,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -318,5 +320,40 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(res.length, 1);
     assert.equal(res[0].group, 'Saved Views');
     assert.equal(res[0].savedView?.id, 'view-1');
+  });
+
+  it('handles snooze helpers, Quick View filtering, and SLA exclusion cleanly', () => {
+    const snoozedInq: FlowInquiry = {
+      ...sampleInquiries[0],
+      id: 'snooze-inq-1',
+      snooze: {
+        until: new Date(baseNow + 90 * 60 * 1000).toISOString(),
+        reason: 'Waiting on carrier verification',
+      },
+    };
+    const expiredSnoozeInq: FlowInquiry = {
+      ...sampleInquiries[1],
+      id: 'snooze-inq-2',
+      snooze: {
+        until: new Date(baseNow - 60 * 1000).toISOString(),
+        reason: 'Already due',
+      },
+    };
+
+    assert.equal(isTicketSnoozed(snoozedInq, baseNow), true);
+    assert.equal(isTicketSnoozed(expiredSnoozeInq, baseNow), false);
+    assert.equal(formatSnoozeCountdown(new Date(baseNow + 30 * 60000).toISOString(), baseNow), '30m');
+    assert.equal(formatSnoozeCountdown(new Date(baseNow + 3 * 3600000).toISOString(), baseNow), '3h');
+    assert.equal(formatSnoozeCountdown(new Date(baseNow - 5000).toISOString(), baseNow), 'Due now');
+
+    const mixed = [snoozedInq, expiredSnoozeInq];
+    assert.deepEqual(
+      applyQuickViewPreset(mixed, 'snoozed', 'Sarah Chen (Billing)', rules, baseNow).map((x) => x.id),
+      ['snooze-inq-1'],
+    );
+    assert.equal(
+      applyQuickViewPreset(mixed, 'sla_risk', 'Sarah Chen (Billing)', rules, baseNow).some((x) => x.id === 'snooze-inq-1'),
+      false,
+    );
   });
 });
