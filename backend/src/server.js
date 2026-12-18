@@ -230,6 +230,17 @@ const publicPortalRateSchema = z.object({
   comment: z.string().trim().max(1000).optional().default(''),
 });
 
+const savedViewSchema = z.object({
+  name: z.string().trim().min(2, 'View name must be at least 2 characters').max(40),
+  activeTab: z.enum(['inquiries', 'approvals', 'archived']).default('inquiries'),
+  selectedCategory: z.string().trim().max(40).default('all'),
+  selectedStatus: z.string().trim().max(40).default('all'),
+  selectedOwner: z.string().trim().max(80).default('all'),
+  selectedTag: z.string().trim().max(40).default('all'),
+  quickView: z.enum(['all', 'mine', 'sla_risk', 'unassigned', 'low_csat']).default('all'),
+  searchQuery: z.string().trim().max(120).default(''),
+});
+
 const loginSchema = z.object({
   email: z.string().trim().email('Valid email is required'),
   password: z.string().min(1, 'Password is required'),
@@ -992,6 +1003,51 @@ app.post('/api/notifications/read', wrap(async (req, res) => {
     await writeStore(store);
   }
   res.json(buildUserNotificationsPayload(store, user));
+}));
+
+// Per-User Saved Custom Inbox Views
+app.get('/api/views', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const views = auth.store.savedViewsByUser?.[auth.user.id] || [];
+  res.json(views);
+}));
+
+app.post('/api/views', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const parsed = savedViewSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid saved view configuration', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  if (!store.savedViewsByUser || typeof store.savedViewsByUser !== 'object') {
+    store.savedViewsByUser = {};
+  }
+  const current = Array.isArray(store.savedViewsByUser[user.id]) ? store.savedViewsByUser[user.id] : [];
+  const view = {
+    id: `view-${crypto.randomUUID().slice(0, 8)}`,
+    ...parsed.data,
+    createdAt: new Date().toISOString(),
+  };
+  store.savedViewsByUser[user.id] = [view, ...current].slice(0, 15);
+  logAudit(store, 'saved_view_created', view.id, { name: view.name, actor: user.name, role: user.role });
+  await writeStore(store);
+  res.status(201).json(store.savedViewsByUser[user.id]);
+}));
+
+app.delete('/api/views/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  const current = Array.isArray(store.savedViewsByUser?.[user.id]) ? store.savedViewsByUser[user.id] : [];
+  const exists = current.some((v) => v.id === req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Saved view not found' });
+
+  store.savedViewsByUser[user.id] = current.filter((v) => v.id !== req.params.id);
+  await writeStore(store);
+  res.json(store.savedViewsByUser[user.id]);
 }));
 
 app.get('/api/dashboard', wrap(async (req, res) => {

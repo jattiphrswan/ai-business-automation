@@ -296,4 +296,27 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.match(md, /4\.75\/5 across 4 response\(s\)/);
     assert.match(md, /#vip-escalation \(3\)/);
   });
+
+  it('includes per-user Saved Views inside Command Palette results', () => {
+    const res = buildCommandPaletteResults('vip billing', {
+      user: { role: 'employee', active: true, permissions: {} },
+      inquiries: [],
+      savedViews: [
+        {
+          id: 'view-1',
+          name: 'VIP Billing Escalations',
+          activeTab: 'inquiries',
+          selectedCategory: 'billing',
+          selectedStatus: 'pending_approval',
+          selectedOwner: 'all',
+          selectedTag: 'vip-escalation',
+          quickView: 'sla_risk',
+          searchQuery: '',
+        },
+      ],
+    });
+    assert.equal(res.length, 1);
+    assert.equal(res[0].group, 'Saved Views');
+    assert.equal(res[0].savedView?.id, 'view-1');
+  });
 });

@@ -409,13 +409,27 @@ export function applyQuickViewPreset<T extends FlowInquiry>(
   return list;
 }
 
+export interface SavedInboxView {
+  id: string;
+  name: string;
+  activeTab: 'inquiries' | 'approvals' | 'archived';
+  selectedCategory: string;
+  selectedStatus: string;
+  selectedOwner: string;
+  selectedTag: string;
+  quickView: QuickViewKey;
+  searchQuery: string;
+  createdAt?: string;
+}
+
 export interface CommandPaletteItem {
   id: string;
-  group: 'Navigation' | 'Quick Views' | 'Actions' | 'Inquiries' | 'Contacts';
+  group: 'Navigation' | 'Saved Views' | 'Quick Views' | 'Actions' | 'Inquiries' | 'Contacts';
   title: string;
   subtitle: string;
   tabTarget?: string;
   quickViewTarget?: QuickViewKey;
+  savedView?: SavedInboxView;
   inquiryId?: string;
   contactEmail?: string;
   actionId?: 'rebalance' | 'sla_scan' | 'export_csv' | 'refresh' | 'logout';
@@ -427,6 +441,7 @@ export function buildCommandPaletteResults(
     user: PermissionCheckUser | null;
     inquiries: FlowInquiry[];
     contacts?: { id: string; name: string; email: string; tier?: string }[];
+    savedViews?: SavedInboxView[];
   },
 ): CommandPaletteItem[] {
   const perm = (key: PermissionKey) => hasPermissionForUser(opts.user, key);
@@ -443,6 +458,16 @@ export function buildCommandPaletteResults(
   if (perm('manageWebhooks') || perm('viewAudit')) items.push({ id: 'nav-webhooks', group: 'Navigation', title: 'Go to Webhooks & Integrations', subtitle: 'Inbound & HMAC outbound hooks', tabTarget: 'webhooks' });
   if (perm('viewAudit')) items.push({ id: 'nav-audit', group: 'Navigation', title: 'Go to Audit Trail', subtitle: 'Security & compliance logs', tabTarget: 'audit' });
   if (perm('manageUsers')) items.push({ id: 'nav-users', group: 'Navigation', title: 'Go to Team & Permissions', subtitle: 'Staff access & session control', tabTarget: 'users' });
+
+  for (const v of opts.savedViews || []) {
+    items.push({
+      id: `view-${v.id}`,
+      group: 'Saved Views',
+      title: `View: ${v.name}`,
+      subtitle: `${v.activeTab} · ${v.selectedCategory}/${v.selectedStatus}${v.selectedTag !== 'all' ? ` · #${v.selectedTag}` : ''}`,
+      savedView: v,
+    });
+  }
 
   items.push(
     { id: 'qv-mine', group: 'Quick Views', title: 'Filter: Assigned to Me', subtitle: 'Show tickets owned by you', quickViewTarget: 'mine' },

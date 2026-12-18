@@ -1624,4 +1624,37 @@ describe('FlowPilot Backend Integration Suite', () => {
     const afterClear = await api('/api/presence', 'GET', auth(managerToken));
     assert.equal(afterClear.data[tMarcus.data.id], undefined);
   });
+
+  it('stores and isolates per-user Saved Custom Inbox Views with create/list/delete lifecycle', async () => {
+    const created = await api('/api/views', 'POST', auth(sarahToken), {
+      name: 'Sarah Billing SLA Queue',
+      activeTab: 'inquiries',
+      selectedCategory: 'billing',
+      selectedStatus: 'pending_approval',
+      selectedOwner: 'Sarah Chen (Billing)',
+      selectedTag: 'vip-escalation',
+      quickView: 'sla_risk',
+      searchQuery: '',
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.length, 1);
+    const viewId = created.data[0].id;
+    assert.equal(created.data[0].name, 'Sarah Billing SLA Queue');
+
+    const sarahList = await api('/api/views', 'GET', auth(sarahToken));
+    assert.equal(sarahList.status, 200);
+    assert.equal(sarahList.data.length, 1);
+
+    // Marcus must not see or delete Sarah's personal saved view
+    const marcusList = await api('/api/views', 'GET', auth(marcusToken));
+    assert.equal(marcusList.status, 200);
+    assert.equal(marcusList.data.some((v) => v.id === viewId), false);
+
+    const marcusDelete = await api(`/api/views/${viewId}`, 'DELETE', auth(marcusToken));
+    assert.equal(marcusDelete.status, 404);
+
+    const sarahDelete = await api(`/api/views/${viewId}`, 'DELETE', auth(sarahToken));
+    assert.equal(sarahDelete.status, 200);
+    assert.equal(sarahDelete.data.length, 0);
+  });
 });

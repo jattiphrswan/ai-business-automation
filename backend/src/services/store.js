@@ -235,10 +235,11 @@ function loadSeedData() {
     notifications: raw.notifications || [],
     outboundWebhooks: raw.outboundWebhooks || [],
     outboundWebhookLogs: raw.outboundWebhookLogs || [],
+    savedViewsByUser: raw.savedViewsByUser || {},
   };
 }
 
-function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, macrosJson, usersJson, sessionsJson, notificationsJson, outboundWebhooksJson, outboundWebhookLogsJson }) {
+function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson, secretJson, alertsJson, templatesJson, knowledgeJson, playbooksJson, macrosJson, usersJson, sessionsJson, notificationsJson, outboundWebhooksJson, outboundWebhookLogsJson, savedViewsJson }) {
   return {
     contacts: contacts.map((row) => ({
       id: row.id,
@@ -307,6 +308,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
     notifications: notificationsJson ? JSON.parse(notificationsJson) : [],
     outboundWebhooks: outboundWebhooksJson ? JSON.parse(outboundWebhooksJson) : [],
     outboundWebhookLogs: outboundWebhookLogsJson ? JSON.parse(outboundWebhookLogsJson) : [],
+    savedViewsByUser: savedViewsJson ? JSON.parse(savedViewsJson) : {},
   };
 }
 
@@ -395,6 +397,7 @@ async function createSqliteAdapter() {
       upsert.run('notifications', JSON.stringify((store.notifications || []).slice(0, 100)));
       upsert.run('outboundWebhooks', JSON.stringify((store.outboundWebhooks || []).slice(0, 30)));
       upsert.run('outboundWebhookLogs', JSON.stringify((store.outboundWebhookLogs || []).slice(0, 30)));
+      upsert.run('savedViewsByUser', JSON.stringify(store.savedViewsByUser || {}));
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
@@ -428,6 +431,7 @@ async function createSqliteAdapter() {
       const notificationsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'notifications'").get();
       const outboundWebhooksRow = db.prepare("SELECT value_json FROM settings WHERE key = 'outboundWebhooks'").get();
       const outboundWebhookLogsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'outboundWebhookLogs'").get();
+      const savedViewsRow = db.prepare("SELECT value_json FROM settings WHERE key = 'savedViewsByUser'").get();
       return mapRowsToStore({
         contacts,
         inquiries,
@@ -445,6 +449,7 @@ async function createSqliteAdapter() {
         notificationsJson: notificationsRow?.value_json,
         outboundWebhooksJson: outboundWebhooksRow?.value_json,
         outboundWebhookLogsJson: outboundWebhookLogsRow?.value_json,
+        savedViewsJson: savedViewsRow?.value_json,
       });
     },
     write: async (store) => write(store),
@@ -584,6 +589,10 @@ async function createPostgresAdapter(connectionString) {
         'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
         ['outboundWebhookLogs', JSON.stringify((store.outboundWebhookLogs || []).slice(0, 30))]
       );
+      await client.query(
+        'INSERT INTO settings (key, value_json) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json',
+        ['savedViewsByUser', JSON.stringify(store.savedViewsByUser || {})]
+      );
 
       await client.query('COMMIT');
     } catch (err) {
@@ -629,6 +638,7 @@ async function createPostgresAdapter(connectionString) {
         notificationsJson: settingsMap.notifications,
         outboundWebhooksJson: settingsMap.outboundWebhooks,
         outboundWebhookLogsJson: settingsMap.outboundWebhookLogs,
+        savedViewsJson: settingsMap.savedViewsByUser,
       });
     },
     write,

@@ -3424,6 +3424,19 @@ button, input, textarea, select {
   border: 1px solid #fdba74;
 }
 
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.86rem;
+}
+
+.shortcut-row:last-child {
+  border-bottom: none;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

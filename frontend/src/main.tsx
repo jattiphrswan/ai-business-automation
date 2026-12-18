@@ -72,7 +72,7 @@ import {
   collectUniqueTags,
   buildOperationsDigestMarkdown,
 } from './utils/flowpilot.ts';
-import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot } from './utils/flowpilot.ts';
+import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -711,6 +711,10 @@ function App() {
   const [tagInputById, setTagInputById] = useState<Record<string, string>>({});
   const [savingTagsId, setSavingTagsId] = useState<string | null>(null);
   const [bulkTagInput, setBulkTagInput] = useState<string>('');
+  const [savedViews, setSavedViews] = useState<SavedInboxView[]>([]);
+  const [newViewName, setNewViewName] = useState('');
+  const [savingView, setSavingView] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   // Team Assignment & Internal Notes state
   const [noteTextById, setNoteTextById] = useState<Record<string, string>>({});
@@ -778,6 +782,8 @@ function App() {
     setUnreadNotifCount(0);
     setNotifPanelOpen(false);
     setQuickView('all');
+    setSavedViews([]);
+    setShortcutsOpen(false);
     setWebhookInfo({ endpoint: '/api/webhooks/incoming', token: '', isMasked: true, recentLogs: [] });
     setSelectedIds([]);
     setExpandedId(null);
@@ -818,6 +824,7 @@ function App() {
         resMacros,
         resOutboundWebhooks,
         resPresence,
+        resViews,
       ] = await Promise.all([
         fetch(`${API}/api/inquiries`, { headers }),
         fetch(`${API}/api/dashboard`, { headers }),
@@ -841,6 +848,7 @@ function App() {
           ? fetch(`${API}/api/outbound-webhooks`, { headers })
           : Promise.resolve(null),
         fetch(`${API}/api/presence`, { headers }),
+        fetch(`${API}/api/views`, { headers }),
       ]);
 
       if (resInquiries.status === 401 || resMetrics.status === 401) {
@@ -887,6 +895,7 @@ function App() {
         if (Array.isArray(ob.availableEvents)) setAvailableOutboundEvents(ob.availableEvents);
       }
       if (resPresence && resPresence.ok) setPresenceByTicket(await resPresence.json());
+      if (resViews && resViews.ok) setSavedViews(await resViews.json());
 
       if (resHealth.ok) {
         const healthData = await resHealth.json();
@@ -932,22 +941,34 @@ function App() {
     };
   }, []);
 
-  // Command Palette (Ctrl+K / Cmd+K)
+  // Command Palette (Ctrl+K / Cmd+K) & Keyboard Triage Shortcuts ([ / ] / ?)
   useEffect(() => {
     if (!currentUser) return;
     function onKeyDown(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setShortcutsOpen(false);
         setPaletteOpen((prev) => !prev);
         setPaletteQuery('');
         setPaletteActiveIdx(0);
-      } else if (e.key === 'Escape') {
+        return;
+      }
+      if (e.key === 'Escape') {
         setPaletteOpen(false);
+        setShortcutsOpen(false);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || paletteOpen) return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentUser]);
+  }, [currentUser, paletteOpen]);
 
   const paletteResults = useMemo(
     () =>
@@ -955,13 +976,74 @@ function App() {
         user: currentUser,
         inquiries,
         contacts,
+        savedViews,
       }),
-    [paletteQuery, currentUser, inquiries, contacts],
+    [paletteQuery, currentUser, inquiries, contacts, savedViews],
   );
+
+  function applySavedView(view: SavedInboxView) {
+    setActiveTab(view.activeTab || 'inquiries');
+    setSelectedCategory(view.selectedCategory || 'all');
+    setSelectedStatus(view.selectedStatus || 'all');
+    setSelectedOwner(view.selectedOwner || 'all');
+    setSelectedTag(view.selectedTag || 'all');
+    setQuickView(view.quickView || 'all');
+    setSearchQuery(view.searchQuery || '');
+    setSelectedContactEmail(null);
+  }
+
+  async function handleSaveCurrentView(e: React.FormEvent) {
+    e.preventDefault();
+    if (newViewName.trim().length < 2) return;
+    setSavingView(true);
+    try {
+      const res = await fetch(`${API}/api/views`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({
+          name: newViewName.trim(),
+          activeTab: activeTab === 'approvals' || activeTab === 'archived' ? activeTab : 'inquiries',
+          selectedCategory,
+          selectedStatus,
+          selectedOwner,
+          selectedTag,
+          quickView,
+          searchQuery,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not save filter view.');
+      setSavedViews(data);
+      setNewViewName('');
+      setFeedback({ text: `Saved custom view "${newViewName.trim()}".`, type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingView(false);
+    }
+  }
+
+  async function handleDeleteSavedView(viewId: string) {
+    try {
+      const res = await fetch(`${API}/api/views/${viewId}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not remove saved view.');
+      setSavedViews(data);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
 
   function executePaletteItem(item: CommandPaletteItem) {
     setPaletteOpen(false);
     setPaletteQuery('');
+    if (item.savedView) {
+      applySavedView(item.savedView);
+      return;
+    }
     if (item.tabTarget) {
       setActiveTab(item.tabTarget as typeof activeTab);
       setSelectedContactEmail(null);
@@ -2637,6 +2719,31 @@ function App() {
     rules,
   ]);
 
+  // Keyboard Ticket Triage Navigation ([ / ] Prev/Next Ticket)
+  useEffect(() => {
+    if (!currentUser) return;
+    function onTicketNavKey(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || paletteOpen || shortcutsOpen) return;
+      if (e.key === ']' || e.key === '[') {
+        if (displayedList.length === 0) return;
+        e.preventDefault();
+        const curIdx = displayedList.findIndex((item) => item.id === expandedId);
+        const nextIdx =
+          e.key === ']'
+            ? curIdx < 0
+              ? 0
+              : Math.min(displayedList.length - 1, curIdx + 1)
+            : curIdx <= 0
+            ? 0
+            : curIdx - 1;
+        setExpandedId(displayedList[nextIdx].id);
+      }
+    }
+    window.addEventListener('keydown', onTicketNavKey);
+    return () => window.removeEventListener('keydown', onTicketNavKey);
+  }, [currentUser, paletteOpen, shortcutsOpen, displayedList, expandedId]);
+
   // Analytics Computation
   const analyticsData = useMemo(() => computeAnalyticsSummary(inquiries, rules), [inquiries, rules]);
   const agentLeaderboard = useMemo(
@@ -3346,6 +3453,16 @@ function App() {
               <Search size={14} />
               <span>Quick Jump</span>
               <kbd className="kbd-hint">Ctrl+K</kbd>
+            </button>
+
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setShortcutsOpen(true)}
+              title="Keyboard Triage Shortcuts (?)"
+              aria-label="Keyboard Shortcuts"
+            >
+              <kbd className="kbd-hint">?</kbd>
             </button>
 
             {/* Real-time Operational Notification Bell */}
@@ -5788,6 +5905,55 @@ function App() {
                         ))}
                       </div>
                     )}
+
+                    <div className="chip-group" style={{ width: '100%', justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="chip-label">Saved Views:</span>
+                        {savedViews.length === 0 ? (
+                          <span className="contact-info">No saved presets yet</span>
+                        ) : (
+                          savedViews.map((v) => (
+                            <span key={v.id} className="custom-tag-pill">
+                              <button
+                                type="button"
+                                className="tag-remove-btn"
+                                style={{ fontSize: '0.74rem', fontWeight: 600 }}
+                                onClick={() => applySavedView(v)}
+                              >
+                                {v.name}
+                              </button>
+                              <button
+                                type="button"
+                                className="tag-remove-btn"
+                                aria-label={`Delete view ${v.name}`}
+                                onClick={() => void handleDeleteSavedView(v.id)}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))
+                        )}
+                      </div>
+                      <form onSubmit={handleSaveCurrentView} className="bulk-tag-inline">
+                        <input
+                          type="text"
+                          minLength={2}
+                          maxLength={40}
+                          placeholder="Save view name..."
+                          aria-label="New saved view name"
+                          value={newViewName}
+                          onChange={(e) => setNewViewName(e.target.value)}
+                          style={{ width: 130 }}
+                        />
+                        <button
+                          type="submit"
+                          className="chip"
+                          disabled={savingView || newViewName.trim().length < 2}
+                        >
+                          {savingView ? 'Saving...' : 'Save View'}
+                        </button>
+                      </form>
+                    </div>
                   </div>
                 )}
 
@@ -6974,6 +7140,38 @@ function App() {
                     </button>
                   ))
                 )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Keyboard Triage Shortcuts Help Modal (?) */}
+        {shortcutsOpen && (
+          <div className="modal-backdrop" onClick={() => setShortcutsOpen(false)}>
+            <div className="cmd-palette-modal" style={{ width: 'min(440px, 92vw)' }} onClick={(e) => e.stopPropagation()}>
+              <div className="notif-dropdown-head" style={{ padding: '14px 18px' }}>
+                <strong>Keyboard Triage Shortcuts</strong>
+                <button type="button" className="chip" onClick={() => setShortcutsOpen(false)}>
+                  ESC
+                </button>
+              </div>
+              <div className="cmd-palette-list" style={{ padding: '8px 18px 16px' }}>
+                <div className="shortcut-row">
+                  <span>Open Global Command Palette</span>
+                  <kbd className="kbd-hint">Ctrl+K / Cmd+K</kbd>
+                </div>
+                <div className="shortcut-row">
+                  <span>Expand Next Visible Ticket</span>
+                  <kbd className="kbd-hint">]</kbd>
+                </div>
+                <div className="shortcut-row">
+                  <span>Expand Previous Visible Ticket</span>
+                  <kbd className="kbd-hint">[</kbd>
+                </div>
+                <div className="shortcut-row">
+                  <span>Toggle Shortcuts Help</span>
+                  <kbd className="kbd-hint">?</kbd>
+                </div>
               </div>
             </div>
           </div>
