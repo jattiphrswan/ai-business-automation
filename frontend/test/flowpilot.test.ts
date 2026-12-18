@@ -12,6 +12,7 @@ import {
   buildCommandPaletteResults,
   scanSensitiveContent,
   redactSensitiveContent,
+  collectUniqueTags,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -249,5 +250,27 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.match(redacted.text, /\[REDACTED_SECRET\]/);
     assert.match(redacted.text, /Bearer \[REDACTED_TOKEN\]/);
     assert.equal(scanSensitiveContent(redacted.text).length, 0);
+  });
+
+  it('collects unique tags sorted by frequency and filters inquiries by selectedTag', () => {
+    const tagged: FlowInquiry[] = [
+      { ...sampleInquiries[0], tags: ['vip-escalation', 'billing-audit'] },
+      { ...sampleInquiries[1], tags: ['vip-escalation', '2fa'] },
+      sampleInquiries[2],
+    ];
+    const tags = collectUniqueTags(tagged);
+    assert.deepEqual(tags, ['vip-escalation', '2fa', 'billing-audit']);
+
+    const byTag = filterInquiriesList(tagged, {
+      activeTab: 'inquiries',
+      selectedContactEmail: null,
+      selectedStatus: 'all',
+      selectedCategory: 'all',
+      selectedOwner: 'all',
+      selectedTag: '2fa',
+      searchQuery: '',
+    });
+    assert.equal(byTag.length, 1);
+    assert.equal(byTag[0].id, sampleInquiries[1].id);
   });
 });

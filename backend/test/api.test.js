@@ -1455,4 +1455,48 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(redactAudit.status, 200);
     assert.ok(redactAudit.data.some((a) => a.entityId === ticket.data.id));
   });
+
+  it('supports normalized custom ticket tags, bulk tagging, RBAC scoping, and CSV export column', async () => {
+    const t1 = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Tag Client One',
+      email: 'tag1@example.com',
+      subject: 'Tagging check one',
+      message: 'General question about enterprise SSO onboarding.',
+    });
+    const t2 = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Tag Client Two',
+      email: 'tag2@example.com',
+      subject: 'Tagging check two',
+      message: 'General question about SOC2 compliance report.',
+    });
+    assert.equal(t1.status, 201);
+    assert.equal(t2.status, 201);
+
+    // Auditor cannot update tags
+    const deniedTag = await api(`/api/inquiries/${t1.data.id}/tags`, 'PATCH', auth(auditorToken), {
+      tags: ['soc2'],
+    });
+    assert.equal(deniedTag.status, 403);
+
+    const updated = await api(`/api/inquiries/${t1.data.id}/tags`, 'PATCH', auth(managerToken), {
+      tags: ['#VIP Escalation!', 'vip-escalation', 'SOC2 Review', 'x'],
+    });
+    assert.equal(updated.status, 200);
+    assert.deepEqual(updated.data.tags, ['vip-escalation', 'soc2-review']);
+
+    // Bulk tag adds #incident-q4 cleanly to both tickets
+    const bulkTagged = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
+      ids: [t1.data.id, t2.data.id],
+      action: 'tag',
+      tag: '#Incident Q4',
+    });
+    assert.equal(bulkTagged.status, 200);
+    assert.equal(bulkTagged.data.processedCount, 2);
+
+    const csvRes = await fetch(`${BASE}/api/export/inquiries.csv?q=soc2-review`, { headers: auth(managerToken) });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /Tags,Subject/);
+    assert.match(csvText, /vip-escalation; soc2-review; incident-q4/);
+  });
 });

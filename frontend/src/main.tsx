@@ -69,6 +69,7 @@ import {
   applyQuickViewPreset,
   buildCommandPaletteResults,
   scanSensitiveContent,
+  collectUniqueTags,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem } from './utils/flowpilot.ts';
 
@@ -212,6 +213,7 @@ interface Inquiry {
     comment?: string;
     ratedAt: string;
   };
+  tags?: string[];
   archivedAt?: string;
   sentAt?: string;
   createdAt: string;
@@ -696,6 +698,10 @@ function App() {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [selectedOwner, setSelectedOwner] = useState<string>('all');
+  const [selectedTag, setSelectedTag] = useState<string>('all');
+  const [tagInputById, setTagInputById] = useState<Record<string, string>>({});
+  const [savingTagsId, setSavingTagsId] = useState<string | null>(null);
+  const [bulkTagInput, setBulkTagInput] = useState<string>('');
 
   // Team Assignment & Internal Notes state
   const [noteTextById, setNoteTextById] = useState<Record<string, string>>({});
@@ -1698,7 +1704,7 @@ function App() {
   }
 
   async function handleBulkAction(
-    action: 'approve' | 'send' | 'assign' | 'archive' | 'restore' | 'macro',
+    action: 'approve' | 'send' | 'assign' | 'archive' | 'restore' | 'macro' | 'tag',
     param?: string,
   ) {
     const bulkPermMap: Record<typeof action, PermissionKey> = {
@@ -1708,6 +1714,7 @@ function App() {
       archive: 'archiveTickets',
       restore: 'archiveTickets',
       macro: 'editDrafts',
+      tag: 'editDrafts',
     };
     if (!hasPerm(bulkPermMap[action])) {
       setFeedback({ text: `Your account does not have permission for bulk ${action}.`, type: 'error' });
@@ -1719,6 +1726,7 @@ function App() {
     try {
       const payload: Record<string, unknown> = { ids: selectedIds, action };
       if (action === 'macro') payload.macroId = param;
+      else if (action === 'tag') payload.tag = param;
       else if (param !== undefined) payload.assignee = param;
 
       const res = await fetch(`${API}/api/inquiries/bulk`, {
@@ -1736,6 +1744,7 @@ function App() {
         archive: 'archived',
         restore: 'restored',
         macro: 'updated via macro',
+        tag: `tagged #${param}`,
       };
       const verb = verbMap[action] || action;
       setFeedback({
@@ -2303,6 +2312,26 @@ function App() {
     }
   }
 
+  async function handleUpdateInquiryTags(id: string, nextTags: string[]) {
+    if (!hasPerm('editDrafts')) return;
+    setSavingTagsId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/tags`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ tags: nextTags }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update ticket tags.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+      setTagInputById((prev) => ({ ...prev, [id]: '' }));
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingTagsId(null);
+    }
+  }
+
   async function handleLogCustomerReply(id: string) {
     if (!hasPerm('createInquiries')) {
       setFeedback({ text: 'Permission to log follow-up replies is restricted.', type: 'error' });
@@ -2451,6 +2480,8 @@ function App() {
     }
   }
 
+  const uniqueTags = useMemo(() => collectUniqueTags(inquiries), [inquiries]);
+
   // Filter & Search Logic
   const displayedList = useMemo(() => {
     const baseFiltered = filterInquiriesList(inquiries, {
@@ -2459,6 +2490,7 @@ function App() {
       selectedStatus,
       selectedCategory,
       selectedOwner,
+      selectedTag,
       searchQuery,
     });
     return applyQuickViewPreset(baseFiltered, quickView, currentUser?.name || '', rules);
@@ -2469,6 +2501,7 @@ function App() {
     selectedStatus,
     selectedCategory,
     selectedOwner,
+    selectedTag,
     searchQuery,
     quickView,
     currentUser?.name,
@@ -5527,6 +5560,21 @@ function App() {
                         </button>
                       ))}
                     </div>
+
+                    {uniqueTags.length > 0 && (
+                      <div className="chip-group">
+                        <span className="chip-label">Tag:</span>
+                        {['all', ...uniqueTags].map((tag) => (
+                          <button
+                            key={tag}
+                            className={`chip ${selectedTag === tag ? 'active' : ''}`}
+                            onClick={() => setSelectedTag(tag)}
+                          >
+                            {tag === 'all' ? 'All' : `#${tag}`}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -5623,6 +5671,29 @@ function App() {
                                 ))}
                               </select>
                             )}
+                            {hasPerm('editDrafts') && (
+                              <div className="bulk-tag-inline">
+                                <input
+                                  type="text"
+                                  placeholder="#tag..."
+                                  aria-label="Bulk add tag"
+                                  value={bulkTagInput}
+                                  onChange={(e) => setBulkTagInput(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="chip"
+                                  disabled={bulkLoading || bulkTagInput.trim().length < 2}
+                                  onClick={() => {
+                                    const val = bulkTagInput.trim();
+                                    setBulkTagInput('');
+                                    void handleBulkAction('tag', val);
+                                  }}
+                                >
+                                  Add Tag
+                                </button>
+                              </div>
+                            )}
                           </>
                         ) : (
                           <span className="bulk-locked">Admin or Manager permission required for batch actions</span>
@@ -5710,6 +5781,11 @@ function App() {
                             ) : null;
                           })()}
                           <span className="tag category">{item.classification.category}</span>
+                          {(item.tags || []).map((tag) => (
+                            <span className="custom-tag-pill" key={tag}>
+                              #{tag}
+                            </span>
+                          ))}
                           <span className={`tag priority ${item.classification.priority}`}>
                             {item.classification.priority} priority
                           </span>
@@ -6133,6 +6209,66 @@ function App() {
                                     </button>
                                   </div>
                                 )}
+
+                                <div className="ticket-tags-editor">
+                                  <div className="ticket-tags-list">
+                                    {(item.tags || []).map((tag) => (
+                                      <span className="custom-tag-pill" key={tag}>
+                                        <span>#{tag}</span>
+                                        {hasPerm('editDrafts') && (
+                                          <button
+                                            type="button"
+                                            className="tag-remove-btn"
+                                            aria-label={`Remove tag ${tag}`}
+                                            disabled={savingTagsId === item.id}
+                                            onClick={() =>
+                                              void handleUpdateInquiryTags(
+                                                item.id,
+                                                (item.tags || []).filter((t) => t !== tag),
+                                              )
+                                            }
+                                          >
+                                            ×
+                                          </button>
+                                        )}
+                                      </span>
+                                    ))}
+                                  </div>
+                                  {hasPerm('editDrafts') && (
+                                    <div className="note-composer">
+                                      <input
+                                        type="text"
+                                        placeholder="Add custom tag (e.g. vip-escalation, bug-confirmed)..."
+                                        value={tagInputById[item.id] || ''}
+                                        onChange={(e) =>
+                                          setTagInputById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            const raw = (tagInputById[item.id] || '').trim();
+                                            if (raw.length >= 2) {
+                                              void handleUpdateInquiryTags(item.id, [...(item.tags || []), raw]);
+                                            }
+                                          }
+                                        }}
+                                      />
+                                      <button
+                                        type="button"
+                                        className="btn-secondary"
+                                        disabled={savingTagsId === item.id || (tagInputById[item.id] || '').trim().length < 2}
+                                        onClick={() => {
+                                          const raw = (tagInputById[item.id] || '').trim();
+                                          if (raw.length >= 2) {
+                                            void handleUpdateInquiryTags(item.id, [...(item.tags || []), raw]);
+                                          }
+                                        }}
+                                      >
+                                        {savingTagsId === item.id ? 'Saving...' : 'Add Tag'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           )}

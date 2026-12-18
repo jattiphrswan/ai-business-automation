@@ -3352,6 +3352,56 @@ button, input, textarea, select {
   margin-bottom: 10px;
 }
 
+.custom-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+
+.tag-remove-btn {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.ticket-tags-editor {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ticket-tags-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bulk-tag-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bulk-tag-inline input {
+  width: 90px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 0.76rem;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

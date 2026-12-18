@@ -40,6 +40,7 @@ export interface FlowInquiry {
     comment?: string;
     ratedAt: string;
   };
+  tags?: string[];
   createdAt: string;
   classification: {
     category: string;
@@ -60,6 +61,7 @@ export interface InquiryFilterOptions {
   selectedStatus: string;
   selectedCategory: string;
   selectedOwner: string;
+  selectedTag?: string;
   searchQuery: string;
 }
 
@@ -138,6 +140,11 @@ export function filterInquiriesList<T extends FlowInquiry>(inquiries: T[], opts:
     list = list.filter((item) => item.assignee === opts.selectedOwner);
   }
 
+  if (opts.selectedTag && opts.selectedTag !== 'all') {
+    const tagLower = opts.selectedTag.toLowerCase();
+    list = list.filter((item) => (item.tags || []).some((t) => t.toLowerCase() === tagLower));
+  }
+
   if (opts.searchQuery.trim()) {
     const q = opts.searchQuery.toLowerCase().trim();
     list = list.filter(
@@ -145,11 +152,25 @@ export function filterInquiriesList<T extends FlowInquiry>(inquiries: T[], opts:
         item.name.toLowerCase().includes(q) ||
         item.email.toLowerCase().includes(q) ||
         item.subject.toLowerCase().includes(q) ||
-        item.message.toLowerCase().includes(q)
+        item.message.toLowerCase().includes(q) ||
+        (item.tags || []).some((t) => t.toLowerCase().includes(q))
     );
   }
 
   return list;
+}
+
+export function collectUniqueTags(inquiries: Pick<FlowInquiry, 'tags'>[]): string[] {
+  const counts = new Map<string, number>();
+  for (const item of inquiries) {
+    for (const tag of item.tags || []) {
+      const clean = tag.trim().toLowerCase();
+      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1);
+    }
+  }
+  return Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag]) => tag);
 }
 
 export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRules, nowMs = Date.now()) {

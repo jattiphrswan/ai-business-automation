@@ -197,9 +197,10 @@ const outboundWebhookSchema = z.object({
 
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
-  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore', 'macro']),
+  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore', 'macro', 'tag']),
   assignee: z.string().trim().max(80).optional(),
   macroId: z.string().trim().max(80).optional(),
+  tag: z.string().trim().max(40).optional(),
 });
 
 const replySchema = z.object({
@@ -1048,7 +1049,7 @@ app.get('/api/export/inquiries.csv', wrap(async (req, res) => {
     if (!includeArchived && item.archivedAt) return false;
     if (statusFilter && statusFilter !== 'all' && item.status.toLowerCase() !== statusFilter) return false;
     if (q) {
-      const hay = `${item.name} ${item.email} ${item.subject} ${item.assignee || ''} ${item.classification?.category || ''}`.toLowerCase();
+      const hay = `${item.name} ${item.email} ${item.subject} ${item.assignee || ''} ${item.classification?.category || ''} ${(item.tags || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1057,7 +1058,7 @@ app.get('/api/export/inquiries.csv', wrap(async (req, res) => {
   const csv = buildCsvDocument(
     [
       'ID', 'Reference', 'Created At', 'Updated At', 'Name', 'Email', 'Channel',
-      'Category', 'Priority', 'Status', 'Assignee', 'SLA Target Hours', 'CSAT Rating', 'CSAT Comment', 'Subject',
+      'Category', 'Priority', 'Status', 'Assignee', 'SLA Target Hours', 'CSAT Rating', 'CSAT Comment', 'Tags', 'Subject',
     ],
     rows.map((item) => [
       item.id,
@@ -1074,6 +1075,7 @@ app.get('/api/export/inquiries.csv', wrap(async (req, res) => {
       item.slaTargetHours ?? '',
       item.csat?.rating ?? '',
       item.csat?.comment ?? '',
+      (item.tags || []).join('; '),
       item.subject,
     ]),
   );
@@ -1939,6 +1941,47 @@ app.post('/api/inquiries/:id/redact', wrap(async (req, res) => {
   res.json({ inquiry, redactedCount });
 }));
 
+function normalizeTagSlug(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, '')
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+}
+
+app.patch('/api/inquiries/:id/tags', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to update ticket tags.')) {
+    return;
+  }
+
+  const rawTags = Array.isArray(req.body?.tags) ? req.body.tags : null;
+  if (!rawTags) return res.status(400).json({ error: 'tags array is required.' });
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  const cleaned = Array.from(new Set(rawTags.map(normalizeTagSlug).filter((t) => t.length >= 2))).slice(0, 10);
+  inquiry.tags = cleaned;
+  inquiry.updatedAt = new Date().toISOString();
+
+  logAudit(store, 'ticket_tags_updated', inquiry.id, {
+    tags: cleaned,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json(inquiry);
+}));
+
 // Regenerate Draft with Chosen Tone
 app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2582,7 +2625,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid bulk request', issues: parsed.error.flatten() });
   }
 
-  const { ids, action, assignee = '', macroId = '' } = parsed.data;
+  const { ids, action, assignee = '', macroId = '', tag = '' } = parsed.data;
   const bulkPermMap = {
     approve: 'approveDrafts',
     send: 'dispatchEmails',
@@ -2590,6 +2633,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     archive: 'archiveTickets',
     restore: 'archiveTickets',
     macro: 'editDrafts',
+    tag: 'editDrafts',
   };
   if (denyIfMissingPerm(user, bulkPermMap[action], res, `Missing permission (${bulkPermMap[action]}) for bulk ${action}.`)) {
     return;
@@ -2598,11 +2642,17 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
   const targetIds = new Set(ids);
   const accessibleTargets = store.inquiries.filter((inq) => targetIds.has(inq.id) && canAccessInquiry(user, inq));
   let selectedMacro = null;
+  let normalizedBulkTag = '';
   if (action === 'macro') {
     if (!macroId) return res.status(400).json({ error: 'macroId is required for bulk macro execution.' });
     selectedMacro = (store.macros || []).find((m) => m.id === macroId);
     if (!selectedMacro) return res.status(404).json({ error: 'Macro not found' });
     if (!validateMacroPermissions(user, selectedMacro, accessibleTargets, res)) return;
+  } else if (action === 'tag') {
+    normalizedBulkTag = normalizeTagSlug(tag);
+    if (normalizedBulkTag.length < 2) {
+      return res.status(400).json({ error: 'Valid tag (min 2 characters) is required for bulk tagging.' });
+    }
   }
 
   const now = new Date().toISOString();
@@ -2639,6 +2689,13 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     } else if (action === 'macro' && selectedMacro) {
       await applyMacroToInquiry(store, user, inquiry, selectedMacro, now);
       updatedIds.push(inquiry.id);
+    } else if (action === 'tag' && normalizedBulkTag) {
+      const prevTags = Array.isArray(inquiry.tags) ? inquiry.tags : [];
+      if (!prevTags.includes(normalizedBulkTag) && prevTags.length < 10) {
+        inquiry.tags = [...prevTags, normalizedBulkTag];
+        inquiry.updatedAt = now;
+        updatedIds.push(inquiry.id);
+      }
     }
   }
 
@@ -2653,12 +2710,14 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       archive: 'bulk_archived',
       restore: 'bulk_restored',
       macro: 'bulk_macro_executed',
+      tag: 'bulk_tagged',
     };
     logAudit(store, auditMap[action], 'bulk-batch', {
       count: updatedIds.length,
       ids: updatedIds,
       ...(action === 'assign' ? { assignee: assignee || 'unassigned' } : {}),
       ...(selectedMacro ? { macroId: selectedMacro.id, macroName: selectedMacro.name } : {}),
+      ...(normalizedBulkTag ? { tag: normalizedBulkTag } : {}),
       actor: user.name,
       role: user.role,
     });
