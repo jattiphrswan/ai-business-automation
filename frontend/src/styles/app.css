@@ -3402,6 +3402,28 @@ button, input, textarea, select {
   font-size: 0.76rem;
 }
 
+.presence-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.presence-pill.viewing {
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #a7f3d0;
+}
+
+.presence-pill.editing {
+  background: #fff7ed;
+  color: #9a3412;
+  border: 1px solid #fdba74;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

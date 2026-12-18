@@ -1563,4 +1563,65 @@ describe('FlowPilot Backend Integration Suite', () => {
       await new Promise((resolve) => srv.close(resolve));
     }
   });
+
+  it('tracks live agent presence per ticket (RBAC-scoped) and prevents stale draft overwrites (409)', async () => {
+    const tSarah = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Presence Sarah',
+      email: 'psarah@example.com',
+      subject: 'Invoice collision test',
+      message: 'Need quick update on March invoice PDF.',
+    });
+    const tMarcus = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Presence Marcus',
+      email: 'pmarcus@example.com',
+      subject: 'Server API collision test',
+      message: 'API gateway timeout bug crash urgent investigation.',
+    });
+    assert.equal(tSarah.status, 201);
+    assert.equal(tMarcus.status, 201);
+
+    // Ensure ownership assignment
+    await api(`/api/inquiries/${tSarah.data.id}/assign`, 'PATCH', auth(managerToken), { assignee: 'Sarah Chen (Billing)' });
+    await api(`/api/inquiries/${tMarcus.data.id}/assign`, 'PATCH', auth(managerToken), { assignee: 'Marcus Vance (Tech Ops)' });
+
+    const p1 = await api(`/api/inquiries/${tSarah.data.id}/presence`, 'POST', auth(managerToken), { mode: 'editing' });
+    assert.equal(p1.status, 200);
+    assert.equal(p1.data.activePeers[0].mode, 'editing');
+
+    const p2 = await api(`/api/inquiries/${tMarcus.data.id}/presence`, 'POST', auth(marcusToken), { mode: 'viewing' });
+    assert.equal(p2.status, 200);
+
+    // Sarah must NOT see Marcus's ticket presence lock
+    const sarahPresence = await api('/api/presence', 'GET', auth(sarahToken));
+    assert.equal(sarahPresence.status, 200);
+    assert.ok(sarahPresence.data[tSarah.data.id]);
+    assert.equal(sarahPresence.data[tMarcus.data.id], undefined);
+
+    // Optimistic concurrency lock: Sarah captures initial updatedAt before Manager edits
+    const initialUpdatedAt = tSarah.data.updatedAt;
+    const managerEdit = await api(`/api/inquiries/${tSarah.data.id}/draft`, 'PATCH', auth(managerToken), {
+      draft: 'Manager verified March invoice #INV-771 and attached updated copy.',
+    });
+    assert.equal(managerEdit.status, 200);
+
+    // Sarah saving with stale expectedUpdatedAt must return 409 DRAFT_CONFLICT
+    const staleSave = await api(`/api/inquiries/${tSarah.data.id}/draft`, 'PATCH', auth(sarahToken), {
+      draft: 'Sarah stale overwrite attempt that should be rejected cleanly.',
+      expectedUpdatedAt: initialUpdatedAt,
+    });
+    assert.equal(staleSave.status, 409);
+    assert.equal(staleSave.data.code, 'DRAFT_CONFLICT');
+
+    // Saving with currentUpdatedAt succeeds cleanly
+    const freshSave = await api(`/api/inquiries/${tSarah.data.id}/draft`, 'PATCH', auth(sarahToken), {
+      draft: 'Sarah reviewed manager draft and added final invoice totals.',
+      expectedUpdatedAt: staleSave.data.currentUpdatedAt,
+    });
+    assert.equal(freshSave.status, 200);
+
+    // Clearing presence removes entry cleanly
+    await api(`/api/inquiries/${tMarcus.data.id}/presence`, 'DELETE', auth(marcusToken));
+    const afterClear = await api('/api/presence', 'GET', auth(managerToken));
+    assert.equal(afterClear.data[tMarcus.data.id], undefined);
+  });
 });

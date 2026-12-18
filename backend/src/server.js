@@ -86,6 +86,11 @@ const inquirySchema = z.object({
 
 const draftEditSchema = z.object({
   draft: z.string().trim().min(5, 'Draft must be at least 5 characters').max(10000),
+  expectedUpdatedAt: z.string().trim().optional(),
+});
+
+const presenceSchema = z.object({
+  mode: z.enum(['viewing', 'editing']).default('viewing'),
 });
 
 const regenerateSchema = z.object({
@@ -292,8 +297,47 @@ function recordFailedLoginAttempt(key) {
   return prev.count;
 }
 
-// Authentication & Authorization Helpers
+// Authentication & Authorization Helpers & Live Presence Tracker
 const sseClients = new Set();
+const PRESENCE_TTL_MS = 45 * 1000;
+const ticketPresenceMap = new Map();
+
+function pruneExpiredPresence(nowMs = Date.now()) {
+  for (const [inquiryId, userMap] of ticketPresenceMap.entries()) {
+    for (const [uid, rec] of userMap.entries()) {
+      if (rec.expiresAt <= nowMs) userMap.delete(uid);
+    }
+    if (userMap.size === 0) ticketPresenceMap.delete(inquiryId);
+  }
+}
+
+function getScopedPresenceSnapshot(store, user) {
+  pruneExpiredPresence();
+  const snapshot = {};
+  for (const [inquiryId, userMap] of ticketPresenceMap.entries()) {
+    const inquiry = store.inquiries.find((i) => i.id === inquiryId);
+    if (!inquiry || !canAccessInquiry(user, inquiry)) continue;
+    snapshot[inquiryId] = Array.from(userMap.values()).map(({ userId, userName, role, mode, at }) => ({
+      userId,
+      userName,
+      role,
+      mode,
+      at,
+    }));
+  }
+  return snapshot;
+}
+
+function clearUserPresence(userId) {
+  let removed = false;
+  for (const [inquiryId, userMap] of ticketPresenceMap.entries()) {
+    if (userMap.delete(userId)) {
+      removed = true;
+      if (userMap.size === 0) ticketPresenceMap.delete(inquiryId);
+    }
+  }
+  return removed;
+}
 
 function sendSseEvent(res, eventName, payload) {
   try {
@@ -323,6 +367,9 @@ function broadcastSync(reason, { targetUserId = null, actor = '' } = {}) {
 }
 
 function disconnectUserStreams(userId) {
+  if (clearUserPresence(userId)) {
+    broadcastSync('presence_updated', { targetUserId: userId });
+  }
   for (const client of Array.from(sseClients)) {
     if (client.userId === userId) {
       sseClients.delete(client);
@@ -417,6 +464,9 @@ app.post('/api/auth/logout', wrap(async (req, res) => {
   if (!auth) return;
   const { store, user, token } = auth;
   store.sessions = (store.sessions || []).filter((s) => s.token !== token);
+  if (clearUserPresence(user.id)) {
+    broadcastSync('presence_updated', { actor: user.name });
+  }
   logAudit(store, 'user_logout', user.id, { email: user.email, actor: user.name, role: user.role });
   await writeStore(store);
   res.json({ ok: true });
@@ -663,6 +713,9 @@ app.get('/api/events', async (req, res, next) => {
     req.on('close', () => {
       clearInterval(keepAlive);
       sseClients.delete(client);
+      if (clearUserPresence(client.userId)) {
+        broadcastSync('presence_updated', { targetUserId: client.userId });
+      }
     });
   } catch (err) {
     next(err);
@@ -2011,15 +2064,89 @@ app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
   if (inquiry.status === 'approved' || inquiry.status === 'sent') {
     return res.status(400).json({ error: 'Cannot edit an already approved or sent response' });
   }
+  if (parsed.data.expectedUpdatedAt && inquiry.updatedAt && parsed.data.expectedUpdatedAt !== inquiry.updatedAt) {
+    return res.status(409).json({
+      error: 'Another teammate updated this draft. Reload latest changes before saving.',
+      code: 'DRAFT_CONFLICT',
+      currentUpdatedAt: inquiry.updatedAt,
+    });
+  }
 
   inquiry.draft = parsed.data.draft;
   inquiry.updatedAt = new Date().toISOString();
   inquiry.isEdited = true;
 
+  const pMap = ticketPresenceMap.get(inquiry.id);
+  if (pMap?.has(user.id)) {
+    pMap.set(user.id, { ...pMap.get(user.id), mode: 'viewing', at: inquiry.updatedAt, expiresAt: Date.now() + PRESENCE_TTL_MS });
+  }
+
   logAudit(store, 'draft_edited', inquiry.id, { actor: user.name, role: user.role });
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
+}));
+
+// Real-Time Agent Ticket Presence & Collision Detection
+app.get('/api/presence', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  res.json(getScopedPresenceSnapshot(auth.store, auth.user));
+}));
+
+app.post('/api/inquiries/:id/presence', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+
+  const parsed = presenceSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid presence mode', issues: parsed.error.flatten() });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  pruneExpiredPresence();
+  // Remove previous ticket presence locks for this user so an operator focuses one ticket at a time
+  clearUserPresence(user.id);
+  const nowIso = new Date().toISOString();
+  const userMap = ticketPresenceMap.get(inquiry.id) || new Map();
+  userMap.set(user.id, {
+    userId: user.id,
+    userName: user.name,
+    role: user.role,
+    mode: parsed.data.mode,
+    at: nowIso,
+    expiresAt: Date.now() + PRESENCE_TTL_MS,
+  });
+  ticketPresenceMap.set(inquiry.id, userMap);
+
+  broadcastSync('presence_updated', { actor: user.name });
+  res.json({
+    inquiryId: inquiry.id,
+    activePeers: Array.from(userMap.values()).map(({ userId, userName, role, mode, at }) => ({
+      userId,
+      userName,
+      role,
+      mode,
+      at,
+    })),
+  });
+}));
+
+app.delete('/api/inquiries/:id/presence', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const userMap = ticketPresenceMap.get(req.params.id);
+  if (userMap && userMap.delete(auth.user.id)) {
+    if (userMap.size === 0) ticketPresenceMap.delete(req.params.id);
+    broadcastSync('presence_updated', { actor: auth.user.name });
+  }
+  res.json({ ok: true });
 }));
 
 // Redact Sensitive Data (Cards / SSN / API Secrets) in Draft

@@ -218,6 +218,7 @@ interface Inquiry {
   archivedAt?: string;
   sentAt?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 const FALLBACK_TEAM_OPERATORS = [
@@ -602,6 +603,9 @@ function App() {
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [presenceByTicket, setPresenceByTicket] = useState<
+    Record<string, { userId: string; userName: string; role: string; mode: 'viewing' | 'editing'; at: string }[]>
+  >({});
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedContactEmail, setSelectedContactEmail] = useState<string | null>(null);
 
@@ -813,6 +817,7 @@ function App() {
         resNotifications,
         resMacros,
         resOutboundWebhooks,
+        resPresence,
       ] = await Promise.all([
         fetch(`${API}/api/inquiries`, { headers }),
         fetch(`${API}/api/dashboard`, { headers }),
@@ -835,6 +840,7 @@ function App() {
         hasPerm('manageWebhooks', activeUser) || hasPerm('viewAudit', activeUser)
           ? fetch(`${API}/api/outbound-webhooks`, { headers })
           : Promise.resolve(null),
+        fetch(`${API}/api/presence`, { headers }),
       ]);
 
       if (resInquiries.status === 401 || resMetrics.status === 401) {
@@ -880,6 +886,7 @@ function App() {
         setOutboundDeliveries(ob.recentDeliveries || []);
         if (Array.isArray(ob.availableEvents)) setAvailableOutboundEvents(ob.availableEvents);
       }
+      if (resPresence && resPresence.ok) setPresenceByTicket(await resPresence.json());
 
       if (resHealth.ok) {
         const healthData = await resHealth.json();
@@ -1030,6 +1037,11 @@ function App() {
               await fetchData(false, authToken, me.user, true);
             }
           })();
+        } else if (reason === 'presence_updated') {
+          void (async () => {
+            const pRes = await fetch(`${API}/api/presence`, { headers: authHeaders(authToken) });
+            if (pRes.ok) setPresenceByTicket(await pRes.json());
+          })();
         } else {
           void fetchData(false, authToken, currentUser, true);
         }
@@ -1047,6 +1059,31 @@ function App() {
       source.close();
     };
   }, [authToken, currentUser?.id]);
+
+  // Live Ticket Presence Heartbeat & Cleanup
+  useEffect(() => {
+    if (!authToken || !currentUser?.id || !expandedId) return;
+    const targetId = expandedId;
+    const mode = editingDraftId === targetId ? 'editing' : 'viewing';
+
+    const sendHeartbeat = () => {
+      void fetch(`${API}/api/inquiries/${targetId}/presence`, {
+        method: 'POST',
+        headers: authHeaders(authToken, true),
+        body: JSON.stringify({ mode }),
+      });
+    };
+
+    sendHeartbeat();
+    const timer = window.setInterval(sendHeartbeat, 25000);
+    return () => {
+      window.clearInterval(timer);
+      void fetch(`${API}/api/inquiries/${targetId}/presence`, {
+        method: 'DELETE',
+        headers: authHeaders(authToken),
+      });
+    };
+  }, [authToken, currentUser?.id, expandedId, editingDraftId]);
 
   async function performLogin(emailInput: string, passwordInput: string) {
     setLoginLoading(true);
@@ -1494,11 +1531,25 @@ function App() {
     setSavingDraft(true);
 
     try {
+      const targetItem = inquiries.find((i) => i.id === id);
       const res = await fetch(`${API}/api/inquiries/${id}/draft`, {
         method: 'PATCH',
         headers: authHeaders(undefined, true),
-        body: JSON.stringify({ draft: draftEditText }),
+        body: JSON.stringify({
+          draft: draftEditText,
+          ...(targetItem?.updatedAt ? { expectedUpdatedAt: targetItem.updatedAt } : {}),
+        }),
       });
+
+      if (res.status === 409) {
+        const conflictData = await res.json().catch(() => ({}));
+        setFeedback({
+          text: conflictData.error || 'Draft was updated by another operator. Latest text loaded.',
+          type: 'error',
+        });
+        await fetchData();
+        return;
+      }
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -5977,6 +6028,23 @@ function App() {
                               <span>{relatedOpen.length} related</span>
                             </span>
                           )}
+                          {(() => {
+                            const peers = (presenceByTicket[item.id] || []).filter((p) => p.userId !== currentUser?.id);
+                            if (peers.length === 0) return null;
+                            const isEditingPeer = peers.some((p) => p.mode === 'editing');
+                            return (
+                              <span
+                                className={`presence-pill ${isEditingPeer ? 'editing' : 'viewing'}`}
+                                title={peers.map((p) => `${p.userName} (${p.mode})`).join(', ')}
+                              >
+                                <Eye size={11} />
+                                <span>
+                                  {peers[0].userName.split(' ')[0]} {isEditingPeer ? 'editing' : 'viewing'}
+                                  {peers.length > 1 ? ` +${peers.length - 1}` : ''}
+                                </span>
+                              </span>
+                            );
+                          })()}
                           {renderSlaBadge(item)}
                           <span className="time-ago">
                             {new Date(item.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -6067,6 +6135,23 @@ function App() {
                               </div>
 
                               <div className="draft-box">
+                                {(() => {
+                                  const editingPeers = (presenceByTicket[item.id] || []).filter(
+                                    (p) => p.userId !== currentUser?.id && p.mode === 'editing'
+                                  );
+                                  if (editingPeers.length === 0) return null;
+                                  return (
+                                    <div className="pii-warning-bar" style={{ background: '#fff7ed', borderColor: '#fed7aa', color: '#9a3412' }}>
+                                      <div className="duplicate-merge-info">
+                                        <AlertTriangle size={14} />
+                                        <span>
+                                          <strong>Collision Warning:</strong>{' '}
+                                          {editingPeers.map((p) => p.userName).join(', ')} is currently editing this draft.
+                                        </span>
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
                                 <div className="draft-header">
                                   <div className="draft-title">
                                     <Sparkles size={14} />
