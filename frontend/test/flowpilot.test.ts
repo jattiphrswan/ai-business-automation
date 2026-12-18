@@ -10,6 +10,8 @@ import {
   findRelatedOpenTickets,
   applyQuickViewPreset,
   buildCommandPaletteResults,
+  scanSensitiveContent,
+  redactSensitiveContent,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -230,5 +232,22 @@ describe('FlowPilot Frontend Utilities Suite', () => {
       contacts: [{ id: 'c1', name: 'Ada Lovelace', email: 'ada@analytical.io', tier: 'vip' }],
     });
     assert.ok(contactMatch.some((x) => x.contactEmail === 'ada@analytical.io'));
+  });
+
+  it('detects and redacts Luhn cards, SSNs, and API/Bearer secrets without flagging normal invoice text', () => {
+    assert.equal(scanSensitiveContent('Invoice #INV-9042 total is $1200 for order 1234567890123.').length, 0);
+
+    const dirty =
+      'Card 4111-1111-1111-1111, SSN 123-45-6789, key sk_live_9876543210abcdef, Bearer abcdefghijklmnopqrstuvwx';
+    const findings = scanSensitiveContent(dirty);
+    assert.equal(findings.length, 4);
+
+    const redacted = redactSensitiveContent(dirty);
+    assert.equal(redacted.redactedCount, 4);
+    assert.match(redacted.text, /\[REDACTED_CARD_1111\]/);
+    assert.match(redacted.text, /\[REDACTED_SSN\]/);
+    assert.match(redacted.text, /\[REDACTED_SECRET\]/);
+    assert.match(redacted.text, /Bearer \[REDACTED_TOKEN\]/);
+    assert.equal(scanSensitiveContent(redacted.text).length, 0);
   });
 });

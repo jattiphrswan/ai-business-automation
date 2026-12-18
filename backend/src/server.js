@@ -21,6 +21,7 @@ import { analyzeAndDraft, regenerateDraft } from './services/ai.js';
 import { sendCustomerEmail, getMailerStatus, verifyMailerConnection, sendTestEmail } from './services/mailer.js';
 import { sendAlertNotification, dispatchOutboundEventWebhooks } from './services/alerts.js';
 import { evaluatePlaybooks } from './services/playbooks.js';
+import { scanSensitiveContent, redactSensitiveContent } from './services/pii.js';
 import {
   ROLE_DEFAULT_PERMISSIONS,
   hashPassword,
@@ -132,6 +133,7 @@ const rulesSchema = z.object({
   autoRouteByCategory: z.boolean().default(true),
   autoSlaMonitorEnabled: z.boolean().default(true),
   slaCheckIntervalMinutes: z.number().int().min(1).max(60).default(5),
+  enforcePiiGuard: z.boolean().default(true),
   categoryRoutes: z.record(
     z.enum(['billing', 'sales', 'support', 'account', 'general']),
     z.string().trim().max(80)
@@ -1902,6 +1904,41 @@ app.patch('/api/inquiries/:id/draft', wrap(async (req, res) => {
   res.json(inquiry);
 }));
 
+// Redact Sensitive Data (Cards / SSN / API Secrets) in Draft
+app.post('/api/inquiries/:id/redact', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Draft editing permission is required to redact sensitive data.')) {
+    return;
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+  if (inquiry.status === 'sent') {
+    return res.status(400).json({ error: 'Cannot redact an already sent response.' });
+  }
+
+  const { text, redactedCount } = redactSensitiveContent(inquiry.draft);
+  if (redactedCount > 0) {
+    inquiry.draft = text;
+    inquiry.isEdited = true;
+    inquiry.updatedAt = new Date().toISOString();
+    logAudit(store, 'draft_redacted', inquiry.id, {
+      redactedCount,
+      actor: user.name,
+      role: user.role,
+    });
+    await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
+  }
+
+  res.json({ inquiry, redactedCount });
+}));
+
 // Regenerate Draft with Chosen Tone
 app.post('/api/inquiries/:id/regenerate', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2456,6 +2493,18 @@ app.post('/api/approvals/:id/approve', wrap((req, res) => handleDecision(req, re
 app.post('/api/approvals/:id/reject', wrap((req, res) => handleDecision(req, res, 'rejected')));
 
 async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = null, actorName = 'Customer Operations Team') {
+  if (store?.rules?.enforcePiiGuard !== false) {
+    const piiFindings = scanSensitiveContent(inquiry.draft);
+    if (piiFindings.length > 0) {
+      const guardErr = new Error(
+        `Pre-send compliance guard blocked delivery (${piiFindings.map((f) => f.label).join(', ')}). Redact sensitive data first.`,
+      );
+      guardErr.status = 422;
+      guardErr.code = 'SENSITIVE_DATA_DETECTED';
+      guardErr.findings = piiFindings;
+      throw guardErr;
+    }
+  }
   const thread = ensureInquiryThread(inquiry);
   const delivery = await sendCustomerEmail(inquiry);
   inquiry.draft = delivery.renderedBody;
@@ -2565,8 +2614,12 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
     } else if (action === 'send' && inquiry.status === 'approved') {
-      await dispatchInquiry(inquiry, now, store, user.name);
-      updatedIds.push(inquiry.id);
+      try {
+        await dispatchInquiry(inquiry, now, store, user.name);
+        updatedIds.push(inquiry.id);
+      } catch (err) {
+        if (err?.code !== 'SENSITIVE_DATA_DETECTED') throw err;
+      }
     } else if (action === 'assign') {
       if (assignee) {
         inquiry.assignee = assignee;
@@ -2982,6 +3035,13 @@ if (fs.existsSync(path.join(frontendDistDir, 'index.html'))) {
 app.use((err, _req, res, _next) => {
   if (err?.type === 'entity.parse.failed' || err?.status === 400) {
     return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  if (err?.status === 422) {
+    return res.status(422).json({
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.findings ? { findings: err.findings } : {}),
+    });
   }
   console.error('API Error:', err);
   res.status(500).json({ error: 'Internal server error' });

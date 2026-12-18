@@ -68,6 +68,7 @@ import {
   findRelatedOpenTickets,
   applyQuickViewPreset,
   buildCommandPaletteResults,
+  scanSensitiveContent,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem } from './utils/flowpilot.ts';
 
@@ -233,6 +234,7 @@ interface RulesConfig {
   autoRouteByCategory: boolean;
   autoSlaMonitorEnabled: boolean;
   slaCheckIntervalMinutes: number;
+  enforcePiiGuard?: boolean;
   categoryRoutes: Record<string, string>;
 }
 
@@ -284,6 +286,7 @@ const DEFAULT_RULES: RulesConfig = {
   autoRouteByCategory: true,
   autoSlaMonitorEnabled: true,
   slaCheckIntervalMinutes: 5,
+  enforcePiiGuard: true,
   categoryRoutes: {
     billing: 'Sarah Chen (Billing)',
     support: 'Marcus Vance (Tech Ops)',
@@ -719,6 +722,7 @@ function App() {
   // Draft editing & AI regenerate state
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [draftEditText, setDraftEditText] = useState<string>('');
+  const [redactingId, setRedactingId] = useState<string | null>(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [draftTone, setDraftTone] = useState<DraftTone>('professional');
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
@@ -1442,6 +1446,35 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setRegeneratingId(null);
+    }
+  }
+
+  async function handleRedactDraft(id: string) {
+    if (!hasPerm('editDrafts')) return;
+    setRedactingId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/redact`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not redact sensitive values.');
+      if (data.inquiry) {
+        setInquiries((prev) => prev.map((inq) => (inq.id === id ? data.inquiry : inq)));
+        if (sendModalInquiry?.id === id) setSendModalInquiry(data.inquiry);
+        if (editingDraftId === id) setDraftEditText(data.inquiry.draft);
+      }
+      setFeedback({
+        text:
+          data.redactedCount > 0
+            ? `Redacted ${data.redactedCount} sensitive item(s) before dispatch.`
+            : 'No unmasked PII or secrets found.',
+        type: 'success',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRedactingId(null);
     }
   }
 
@@ -3999,6 +4032,16 @@ function App() {
                     />
                   </div>
                 </div>
+
+                <label className="rule-toggle" style={{ marginTop: 12 }}>
+                  <input
+                    type="checkbox"
+                    disabled={!hasPerm('manageRules')}
+                    checked={rulesDraft.enforcePiiGuard !== false}
+                    onChange={(e) => setRulesDraft({ ...rulesDraft, enforcePiiGuard: e.target.checked })}
+                  />
+                  <span>Enforce Pre-Send PII &amp; Secret Compliance Guard (blocks cards, SSNs, API/Bearer keys)</span>
+                </label>
               </div>
 
               <div className="rule-card full-span">
@@ -5828,6 +5871,32 @@ function App() {
                                     )}
                                 </div>
 
+                                {(() => {
+                                  const piiFindings = item.status !== 'sent' ? scanSensitiveContent(isEditingThisDraft ? draftEditText : item.draft) : [];
+                                  if (piiFindings.length === 0) return null;
+                                  return (
+                                    <div className="pii-warning-bar">
+                                      <div className="duplicate-merge-info">
+                                        <ShieldCheck size={14} />
+                                        <span>
+                                          <strong>Sensitive data detected:</strong>{' '}
+                                          {piiFindings.map((f) => `${f.label} (${f.preview})`).join(', ')}
+                                        </span>
+                                      </div>
+                                      {hasPerm('editDrafts') && (
+                                        <button
+                                          type="button"
+                                          className="btn-secondary"
+                                          disabled={redactingId === item.id}
+                                          onClick={() => void handleRedactDraft(item.id)}
+                                        >
+                                          {redactingId === item.id ? 'Redacting...' : 'Redact Sensitive Data'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
                                 {(item.classification.matchedArticles?.length || 0) > 0 && (
                                   <div className="kb-grounding-bar">
                                     <BookOpen size={13} />
@@ -6182,6 +6251,32 @@ function App() {
                     </div>
 
                     <div className="email-preview-envelope">
+                      {(() => {
+                        const modalDraft = interpolateDraft(sendModalInquiry.draft, sendModalInquiry);
+                        const modalFindings = scanSensitiveContent(modalDraft);
+                        if (modalFindings.length === 0) return null;
+                        return (
+                          <div className="pii-warning-bar" style={{ margin: '10px 14px 0' }}>
+                            <div className="duplicate-merge-info">
+                              <ShieldCheck size={14} />
+                              <span>
+                                <strong>Blocked by Compliance Guard:</strong>{' '}
+                                {modalFindings.map((f) => f.label).join(', ')}
+                              </span>
+                            </div>
+                            {hasPerm('editDrafts') && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={redactingId === sendModalInquiry.id}
+                                onClick={() => void handleRedactDraft(sendModalInquiry.id)}
+                              >
+                                {redactingId === sendModalInquiry.id ? 'Redacting...' : 'Redact Now'}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="email-preview-header">
                         <div className="email-logo">FlowPilot</div>
                         <span className="email-secure-badge">

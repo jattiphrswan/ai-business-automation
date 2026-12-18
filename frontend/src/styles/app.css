@@ -3337,6 +3337,21 @@ button, input, textarea, select {
   color: var(--text-muted);
 }
 
+.pii-warning-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 0.78rem;
+  margin-bottom: 10px;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

@@ -1411,4 +1411,48 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(bulkAudit.status, 200);
     assert.ok(bulkAudit.data.length >= 1);
   });
+
+  it('blocks outbound delivery containing unmasked PII or secrets (422) until redacted cleanly', async () => {
+    const ticket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Compliance Client',
+      email: 'pii@enterprise.io',
+      subject: 'Card & API Key Echo Guard',
+      message: 'Checking general billing documentation.',
+    });
+    assert.equal(ticket.status, 201);
+
+    const edited = await api(`/api/inquiries/${ticket.data.id}/draft`, 'PATCH', auth(managerToken), {
+      draft: 'Confirming card 4111-1111-1111-1111, SSN 123-45-6789, and secret sk_live_9876543210abcdef on file.',
+    });
+    assert.equal(edited.status, 200);
+
+    const approved = await api(`/api/approvals/${ticket.data.id}/approve`, 'POST', auth(managerToken));
+    assert.equal(approved.status, 200);
+
+    // Pre-send compliance guard blocks dispatch with HTTP 422
+    const blocked = await api(`/api/inquiries/${ticket.data.id}/send`, 'POST', auth(managerToken));
+    assert.equal(blocked.status, 422);
+    assert.equal(blocked.data.code, 'SENSITIVE_DATA_DETECTED');
+    assert.equal(blocked.data.findings.length, 3);
+
+    // Auditor lacks editDrafts -> 403
+    const deniedRedact = await api(`/api/inquiries/${ticket.data.id}/redact`, 'POST', auth(auditorToken));
+    assert.equal(deniedRedact.status, 403);
+
+    // Manager redacts sensitive values and dispatches cleanly
+    const redacted = await api(`/api/inquiries/${ticket.data.id}/redact`, 'POST', auth(managerToken));
+    assert.equal(redacted.status, 200);
+    assert.equal(redacted.data.redactedCount, 3);
+    assert.match(redacted.data.inquiry.draft, /\[REDACTED_CARD_1111\]/);
+    assert.match(redacted.data.inquiry.draft, /\[REDACTED_SSN\]/);
+    assert.match(redacted.data.inquiry.draft, /\[REDACTED_SECRET\]/);
+
+    const sent = await api(`/api/inquiries/${ticket.data.id}/send`, 'POST', auth(managerToken));
+    assert.equal(sent.status, 200);
+    assert.equal(sent.data.status, 'sent');
+
+    const redactAudit = await api('/api/audit?type=draft_redacted', 'GET', auth(auditorToken));
+    assert.equal(redactAudit.status, 200);
+    assert.ok(redactAudit.data.some((a) => a.entityId === ticket.data.id));
+  });
 });
