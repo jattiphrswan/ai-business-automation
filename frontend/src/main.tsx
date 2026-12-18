@@ -70,8 +70,9 @@ import {
   buildCommandPaletteResults,
   scanSensitiveContent,
   collectUniqueTags,
+  buildOperationsDigestMarkdown,
 } from './utils/flowpilot.ts';
-import type { QuickViewKey, CommandPaletteItem } from './utils/flowpilot.ts';
+import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -496,6 +497,10 @@ function App() {
     breachedInquiries: [],
   });
   const [scanningSla, setScanningSla] = useState(false);
+  const [digestHours, setDigestHours] = useState<24 | 168>(24);
+  const [digestReport, setDigestReport] = useState<(OperationsDigestSnapshot & { markdownSummary?: string }) | null>(null);
+  const [loadingDigest, setLoadingDigest] = useState(false);
+  const [sendingDigest, setSendingDigest] = useState(false);
   const [quickView, setQuickView] = useState<QuickViewKey>('all');
   const [notifications, setNotifications] = useState<
     {
@@ -1540,6 +1545,79 @@ function App() {
     } finally {
       setScanningSla(false);
     }
+  }
+
+  async function handleGenerateDigest(hours: 24 | 168 = digestHours) {
+    if (!hasPerm('viewAnalytics')) return;
+    setDigestHours(hours);
+    setLoadingDigest(true);
+    try {
+      const res = await fetch(`${API}/api/reports/digest?hours=${hours}`, { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not generate operations digest.');
+      setDigestReport(data);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setLoadingDigest(false);
+    }
+  }
+
+  async function handleSendDigestToAlerts() {
+    if (!hasPerm('viewAnalytics') || !hasPerm('manageRules')) return;
+    setSendingDigest(true);
+    try {
+      const res = await fetch(`${API}/api/reports/digest/send`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ hours: digestHours }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not dispatch operations digest.');
+      if (data.digest) setDigestReport(data.digest);
+      setFeedback({
+        text: data.alertDispatched
+          ? `Operations digest (${digestHours}h) delivered to configured alert channel.`
+          : `Digest snapshot generated${data.error ? ` (${data.error})` : ''}.`,
+        type: data.alertDispatched ? 'success' : 'error',
+      });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSendingDigest(false);
+    }
+  }
+
+  function getActiveDigestSnapshot(): OperationsDigestSnapshot & { markdownSummary: string } {
+    if (digestReport && digestReport.periodHours === digestHours) {
+      return {
+        ...digestReport,
+        markdownSummary: digestReport.markdownSummary || buildOperationsDigestMarkdown(digestReport),
+      };
+    }
+    const nowMs = Date.now();
+    const cutoff = nowMs - digestHours * 3600 * 1000;
+    const active = inquiries.filter((x) => !x.archivedAt);
+    const snap: OperationsDigestSnapshot = {
+      periodHours: digestHours,
+      generatedAt: new Date(nowMs).toISOString(),
+      generatedBy: currentUser?.name || 'Operations Team',
+      receivedInWindow: inquiries.filter((x) => Date.parse(x.createdAt) >= cutoff).length,
+      sentInWindow: inquiries.filter((x) => x.sentAt && Date.parse(x.sentAt) >= cutoff).length,
+      pendingApprovalCount: active.filter((x) => x.status === 'pending_approval').length,
+      unassignedOpenCount: active.filter((x) => !x.assignee && x.status !== 'sent' && x.status !== 'rejected').length,
+      slaBreachedCount: slaSnapshot.breachedCount,
+      slaAtRiskCount: slaSnapshot.atRiskCount,
+      csatCount: analyticsData.csatCount,
+      avgCsat: analyticsData.avgCsat,
+      topCategories: analyticsData.categories.slice(0, 5).map((c) => ({ name: c.name, count: c.count })),
+      topTags: uniqueTags.slice(0, 5).map((t) => ({
+        name: t,
+        count: active.filter((i) => (i.tags || []).includes(t)).length,
+      })),
+    };
+    return { ...snap, markdownSummary: buildOperationsDigestMarkdown(snap) };
   }
 
   // Outbound Alerts Helpers
@@ -3795,6 +3873,90 @@ function App() {
                   </tbody>
                 </table>
               </div>
+            </div>
+
+            <div className="card full-width" style={{ marginTop: 20 }}>
+              {(() => {
+                const liveDigest = getActiveDigestSnapshot();
+                return (
+                  <>
+                    <div className="card-header space-between">
+                      <div>
+                        <h2>Executive Operations Digest &amp; Shift Handoff</h2>
+                        <p>
+                          Snapshot window: Last {liveDigest.periodHours}h · {liveDigest.receivedInWindow} received ·{' '}
+                          {liveDigest.sentInWindow} sent · {liveDigest.pendingApprovalCount} awaiting approval
+                        </p>
+                      </div>
+                      <div className="rules-actions">
+                        <button
+                          type="button"
+                          className={`chip ${digestHours === 24 ? 'active' : ''}`}
+                          onClick={() => void handleGenerateDigest(24)}
+                        >
+                          Last 24h
+                        </button>
+                        <button
+                          type="button"
+                          className={`chip ${digestHours === 168 ? 'active' : ''}`}
+                          onClick={() => void handleGenerateDigest(168)}
+                        >
+                          Last 7d
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={loadingDigest}
+                          onClick={() => void handleGenerateDigest(digestHours)}
+                        >
+                          <RefreshCw size={13} className={loadingDigest ? 'spin' : ''} />
+                          <span>Refresh</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => void copyToClipboard('digest', liveDigest.markdownSummary)}
+                        >
+                          <Copy size={13} />
+                          <span>{copiedKey === 'digest' ? 'Copied' : 'Copy Markdown'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => {
+                            const blob = new Blob([liveDigest.markdownSummary], { type: 'text/markdown;charset=utf-8;' });
+                            const url = URL.createObjectURL(blob);
+                            const link = document.createElement('a');
+                            link.href = url;
+                            link.download = `flowpilot_digest_${digestHours}h_${new Date().toISOString().slice(0, 10)}.md`;
+                            document.body.appendChild(link);
+                            link.click();
+                            document.body.removeChild(link);
+                            URL.revokeObjectURL(url);
+                          }}
+                        >
+                          <Download size={13} />
+                          <span>Download .md</span>
+                        </button>
+                        {hasPerm('manageRules') && (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={sendingDigest}
+                            onClick={() => void handleSendDigestToAlerts()}
+                          >
+                            <BellRing size={13} />
+                            <span>{sendingDigest ? 'Dispatching...' : 'Send to Alert Channel'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <pre className="webhook-payload-pre" style={{ marginTop: 10 }}>
+                      {liveDigest.markdownSummary}
+                    </pre>
+                  </>
+                );
+              })()}
             </div>
           </div>
         ) : activeTab === 'audit' ? (

@@ -173,6 +173,43 @@ export function collectUniqueTags(inquiries: Pick<FlowInquiry, 'tags'>[]): strin
     .map(([tag]) => tag);
 }
 
+export interface OperationsDigestSnapshot {
+  periodHours: number;
+  generatedAt: string;
+  generatedBy: string;
+  receivedInWindow: number;
+  sentInWindow: number;
+  pendingApprovalCount: number;
+  unassignedOpenCount: number;
+  slaBreachedCount: number;
+  slaAtRiskCount: number;
+  csatCount: number;
+  avgCsat: number | null;
+  topCategories: { name: string; count: number }[];
+  topTags: { name: string; count: number }[];
+}
+
+export function buildOperationsDigestMarkdown(d: OperationsDigestSnapshot): string {
+  const cats = d.topCategories.length
+    ? d.topCategories.map((c) => `${c.name} (${c.count})`).join(', ')
+    : 'None';
+  const tags = d.topTags.length ? d.topTags.map((t) => `#${t.name} (${t.count})`).join(', ') : 'None';
+  const csatLine = d.avgCsat != null ? `${d.avgCsat}/5 across ${d.csatCount} response(s)` : 'No ratings recorded yet';
+  return [
+    `# FlowPilot Operations Digest (Last ${d.periodHours}h)`,
+    `Generated: ${d.generatedAt} by ${d.generatedBy}`,
+    '',
+    `- **Tickets Received (${d.periodHours}h):** ${d.receivedInWindow}`,
+    `- **Responses Sent (${d.periodHours}h):** ${d.sentInWindow}`,
+    `- **Pending Manager Approval:** ${d.pendingApprovalCount}`,
+    `- **Unassigned Open Queue:** ${d.unassignedOpenCount}`,
+    `- **SLA Status:** ${d.slaBreachedCount} breached · ${d.slaAtRiskCount} at risk`,
+    `- **CSAT Score:** ${csatLine}`,
+    `- **Top Categories:** ${cats}`,
+    `- **Top Tags:** ${tags}`,
+  ].join('\n');
+}
+
 export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRules, nowMs = Date.now()) {
   const total = inquiries.length;
   if (total === 0) {

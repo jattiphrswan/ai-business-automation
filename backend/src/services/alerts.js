@@ -12,6 +12,7 @@ export function formatAlertPayload(provider, eventType, details) {
     response_dispatched: '✉️ Customer Response Dispatched',
     sla_breach_alert: '⏰ FlowPilot SLA Breach Alert',
     low_csat_alert: '⭐ Low Customer Satisfaction Rating',
+    operations_digest: '📊 FlowPilot Operations Digest',
     test_alert: '🔔 FlowPilot Test Alert',
   };
 

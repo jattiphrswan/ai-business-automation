@@ -1499,4 +1499,68 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.match(csvText, /Tags,Subject/);
     assert.match(csvText, /vip-escalation; soc2-review; incident-q4/);
   });
+
+  it('generates RBAC-scoped Operations Digest snapshots and dispatches Markdown briefings to alert webhooks', async () => {
+    // Sarah without viewAnalytics is denied digest access
+    const sarahDenied = await api('/api/reports/digest', 'GET', auth(sarahToken));
+    assert.equal(sarahDenied.status, 403);
+
+    const managerDigest = await api('/api/reports/digest?hours=24', 'GET', auth(managerToken));
+    assert.equal(managerDigest.status, 200);
+    assert.equal(managerDigest.data.periodHours, 24);
+    assert.ok(managerDigest.data.receivedInWindow >= 1);
+    assert.match(managerDigest.data.markdownSummary, /# FlowPilot Operations Digest \(Last 24h\)/);
+    assert.match(managerDigest.data.markdownSummary, /#vip-escalation/);
+
+    // Auditor lacks manageRules so cannot dispatch digest alert
+    const auditorDenied = await api('/api/reports/digest/send', 'POST', auth(auditorToken), { hours: 24 });
+    assert.equal(auditorDenied.status, 403);
+
+    const delivered = [];
+    const srv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += c;
+      });
+      req.on('end', () => {
+        delivered.push(JSON.parse(body));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+
+    try {
+      const savedAlerts = await api('/api/alerts', 'PATCH', auth(adminToken), {
+        enabled: true,
+        provider: 'slack',
+        webhookUrl: `http://127.0.0.1:${port}/digest`,
+        notifyOnHighPriority: true,
+        notifyOnEscalation: true,
+        notifyOnDispatch: false,
+      });
+      assert.equal(savedAlerts.status, 200);
+
+      const sent = await api('/api/reports/digest/send', 'POST', auth(managerToken), { hours: 168 });
+      assert.equal(sent.status, 200);
+      assert.equal(sent.data.alertDispatched, true);
+      assert.equal(delivered.length, 1);
+      assert.match(delivered[0].text, /FlowPilot Operations Digest/);
+
+      const auditRes = await api('/api/audit?type=operations_digest_generated', 'GET', auth(auditorToken));
+      assert.equal(auditRes.status, 200);
+      assert.ok(auditRes.data.length >= 1);
+    } finally {
+      await api('/api/alerts', 'PATCH', auth(adminToken), {
+        enabled: false,
+        provider: 'slack',
+        webhookUrl: '',
+        notifyOnHighPriority: true,
+        notifyOnEscalation: true,
+        notifyOnDispatch: false,
+      });
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
 });

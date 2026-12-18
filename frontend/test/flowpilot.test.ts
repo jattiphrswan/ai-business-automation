@@ -13,6 +13,7 @@ import {
   scanSensitiveContent,
   redactSensitiveContent,
   collectUniqueTags,
+  buildOperationsDigestMarkdown,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -272,5 +273,27 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     });
     assert.equal(byTag.length, 1);
     assert.equal(byTag[0].id, sampleInquiries[1].id);
+  });
+
+  it('formats Operations Digest snapshot cleanly into Markdown', () => {
+    const md = buildOperationsDigestMarkdown({
+      periodHours: 24,
+      generatedAt: '2026-12-18T10:00:00.000Z',
+      generatedBy: 'Operations Manager',
+      receivedInWindow: 12,
+      sentInWindow: 9,
+      pendingApprovalCount: 2,
+      unassignedOpenCount: 1,
+      slaBreachedCount: 0,
+      slaAtRiskCount: 1,
+      csatCount: 4,
+      avgCsat: 4.75,
+      topCategories: [{ name: 'billing', count: 6 }],
+      topTags: [{ name: 'vip-escalation', count: 3 }],
+    });
+    assert.match(md, /# FlowPilot Operations Digest \(Last 24h\)/);
+    assert.match(md, /Tickets Received \(24h\):\*\* 12/);
+    assert.match(md, /4\.75\/5 across 4 response\(s\)/);
+    assert.match(md, /#vip-escalation \(3\)/);
   });
 });

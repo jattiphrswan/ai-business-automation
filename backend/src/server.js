@@ -968,6 +968,122 @@ app.get('/api/dashboard', wrap(async (req, res) => {
   });
 }));
 
+function buildOperationsDigest(store, user, rawHours = 24) {
+  const periodHours = Math.max(1, Math.min(168, Number(rawHours) || 24));
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - periodHours * 3600 * 1000;
+  const visible = store.inquiries.filter((item) => canAccessInquiry(user, item));
+  const active = visible.filter((item) => !item.archivedAt);
+  const receivedInWindow = visible.filter((item) => Date.parse(item.createdAt) >= cutoffMs).length;
+  const sentInWindow = visible.filter((item) => item.sentAt && Date.parse(item.sentAt) >= cutoffMs).length;
+  const pendingApprovalCount = active.filter((item) => item.status === 'pending_approval').length;
+  const unassignedOpenCount = active.filter(
+    (item) => !item.assignee && item.status !== 'sent' && item.status !== 'rejected'
+  ).length;
+  const sla = computeSlaSnapshot({ ...store, inquiries: visible });
+  const rated = visible.filter((item) => typeof item.csat?.rating === 'number');
+  const avgCsat = rated.length
+    ? Number((rated.reduce((sum, x) => sum + x.csat.rating, 0) / rated.length).toFixed(2))
+    : null;
+
+  const catCounts = new Map();
+  const tagCounts = new Map();
+  for (const item of active) {
+    const cat = String(item.classification?.category || 'general').toLowerCase();
+    catCounts.set(cat, (catCounts.get(cat) || 0) + 1);
+    for (const tag of item.tags || []) {
+      const clean = String(tag).trim().toLowerCase();
+      if (clean) tagCounts.set(clean, (tagCounts.get(clean) || 0) + 1);
+    }
+  }
+  const topCategories = Array.from(catCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 5)
+    .map(([name, count]) => ({ name, count }));
+  const topTags = Array.from(tagCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 5)
+    .map(([name, count]) => ({ name, count }));
+
+  const generatedAt = new Date(nowMs).toISOString();
+  const digest = {
+    periodHours,
+    generatedAt,
+    generatedBy: user.name,
+    receivedInWindow,
+    sentInWindow,
+    pendingApprovalCount,
+    unassignedOpenCount,
+    slaBreachedCount: sla.breachedCount,
+    slaAtRiskCount: sla.atRiskCount,
+    csatCount: rated.length,
+    avgCsat,
+    topCategories,
+    topTags,
+  };
+
+  const catText = topCategories.length ? topCategories.map((c) => `${c.name} (${c.count})`).join(', ') : 'None';
+  const tagText = topTags.length ? topTags.map((t) => `#${t.name} (${t.count})`).join(', ') : 'None';
+  const csatText = avgCsat != null ? `${avgCsat}/5 across ${rated.length} response(s)` : 'No ratings recorded yet';
+  digest.markdownSummary = [
+    `# FlowPilot Operations Digest (Last ${periodHours}h)`,
+    `Generated: ${generatedAt} by ${user.name}`,
+    '',
+    `- **Tickets Received (${periodHours}h):** ${receivedInWindow}`,
+    `- **Responses Sent (${periodHours}h):** ${sentInWindow}`,
+    `- **Pending Manager Approval:** ${pendingApprovalCount}`,
+    `- **Unassigned Open Queue:** ${unassignedOpenCount}`,
+    `- **SLA Status:** ${sla.breachedCount} breached · ${sla.atRiskCount} at risk`,
+    `- **CSAT Score:** ${csatText}`,
+    `- **Top Categories:** ${catText}`,
+    `- **Top Tags:** ${tagText}`,
+  ].join('\n');
+
+  return digest;
+}
+
+app.get('/api/reports/digest', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'viewAnalytics', res, 'Analytics permission is required for operations digests.')) {
+    return;
+  }
+  res.json(buildOperationsDigest(auth.store, auth.user, req.query?.hours));
+}));
+
+app.post('/api/reports/digest/send', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'viewAnalytics', res, 'Analytics permission is required.')) return;
+  if (denyIfMissingPerm(user, 'manageRules', res, 'Dispatching operations digests requires rules permission.')) return;
+
+  const digest = buildOperationsDigest(store, user, req.body?.hours);
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  let alertDispatched = false;
+  let error = null;
+
+  if (alerts.webhookUrl) {
+    const result = await sendAlertNotification(alerts, 'operations_digest', {
+      message: digest.markdownSummary,
+      periodHours: digest.periodHours,
+    }, true);
+    alertDispatched = Boolean(result.sent);
+    error = result.error || null;
+  } else {
+    error = 'No Slack/Discord alert webhook URL configured.';
+  }
+
+  logAudit(store, 'operations_digest_generated', 'operations-digest', {
+    periodHours: digest.periodHours,
+    alertDispatched,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  res.json({ digest, alertDispatched, ...(error ? { error } : {}) });
+}));
+
 // Inquiries & Contacts & Audit (Protected & Scoped by Permissions)
 app.get('/api/inquiries', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
