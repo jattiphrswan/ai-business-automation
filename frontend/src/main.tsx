@@ -280,6 +280,10 @@ interface AlertsConfig {
   notifyOnHighPriority: boolean;
   notifyOnEscalation: boolean;
   notifyOnDispatch: boolean;
+  autoDigestEnabled?: boolean;
+  autoDigestIntervalHours?: number;
+  autoDigestPeriodHours?: number;
+  lastDigestDispatchedAt?: string | null;
   isMasked?: boolean;
 }
 
@@ -290,6 +294,10 @@ const DEFAULT_ALERTS: AlertsConfig = {
   notifyOnHighPriority: true,
   notifyOnEscalation: true,
   notifyOnDispatch: false,
+  autoDigestEnabled: false,
+  autoDigestIntervalHours: 24,
+  autoDigestPeriodHours: 24,
+  lastDigestDispatchedAt: null,
 };
 
 const DEFAULT_RULES: RulesConfig = {
@@ -1861,6 +1869,9 @@ function App() {
           notifyOnHighPriority: alertsDraft.notifyOnHighPriority,
           notifyOnEscalation: alertsDraft.notifyOnEscalation,
           notifyOnDispatch: alertsDraft.notifyOnDispatch,
+          autoDigestEnabled: Boolean(alertsDraft.autoDigestEnabled),
+          autoDigestIntervalHours: Number(alertsDraft.autoDigestIntervalHours || 24),
+          autoDigestPeriodHours: Number(alertsDraft.autoDigestPeriodHours || 24),
         }),
       });
       const data = await res.json();
@@ -4945,7 +4956,56 @@ function App() {
                     />
                     <span>Email Dispatches</span>
                   </label>
+                  <label className="rule-toggle">
+                    <input
+                      type="checkbox"
+                      disabled={!hasPerm('manageRules')}
+                      checked={Boolean(alertsDraft.autoDigestEnabled)}
+                      onChange={(e) => setAlertsDraft({ ...alertsDraft, autoDigestEnabled: e.target.checked })}
+                    />
+                    <span>Scheduled Operations Digest</span>
+                  </label>
                 </div>
+
+                {alertsDraft.autoDigestEnabled && (
+                  <div className="sla-inputs" style={{ marginTop: 12 }}>
+                    <div className="form-group">
+                      <label htmlFor="digest-cadence">Auto-Dispatch Cadence</label>
+                      <select
+                        id="digest-cadence"
+                        disabled={!hasPerm('manageRules')}
+                        value={alertsDraft.autoDigestIntervalHours || 24}
+                        onChange={(e) =>
+                          setAlertsDraft({ ...alertsDraft, autoDigestIntervalHours: Number(e.target.value) })
+                        }
+                      >
+                        <option value={8}>Every 8h (Shift Handoff)</option>
+                        <option value={12}>Every 12h</option>
+                        <option value={24}>Every 24h (Daily)</option>
+                        <option value={168}>Every 7 Days (Weekly)</option>
+                      </select>
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="digest-lookback">Report Lookback Window</label>
+                      <select
+                        id="digest-lookback"
+                        disabled={!hasPerm('manageRules')}
+                        value={alertsDraft.autoDigestPeriodHours || 24}
+                        onChange={(e) =>
+                          setAlertsDraft({ ...alertsDraft, autoDigestPeriodHours: Number(e.target.value) })
+                        }
+                      >
+                        <option value={24}>Last 24 Hours</option>
+                        <option value={168}>Last 7 Days</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+                {alertsDraft.autoDigestEnabled && alertsDraft.lastDigestDispatchedAt && (
+                  <p className="rule-desc" style={{ marginTop: 8, marginBottom: 0 }}>
+                    Last auto-dispatched: <strong>{new Date(alertsDraft.lastDigestDispatchedAt).toLocaleString()}</strong>
+                  </p>
+                )}
               </div>
 
               <div className="rule-card full-span">

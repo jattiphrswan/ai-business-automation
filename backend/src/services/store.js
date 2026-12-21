@@ -41,6 +41,10 @@ export const DEFAULT_ALERTS = {
   notifyOnHighPriority: true,
   notifyOnEscalation: true,
   notifyOnDispatch: false,
+  autoDigestEnabled: false,
+  autoDigestIntervalHours: 24,
+  autoDigestPeriodHours: 24,
+  lastDigestDispatchedAt: null,
 };
 
 export const DEFAULT_TEMPLATES = [

@@ -1982,4 +1982,69 @@ describe('FlowPilot Backend Integration Suite', () => {
       assert.equal(updated.snooze, undefined);
     }
   });
+
+  it('auto-dispatches scheduled Operations Digest briefings to alert webhooks and respects cadence cooldown', async () => {
+    const captured = [];
+    const srv = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        captured.push(JSON.parse(raw || '{}'));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+
+    try {
+      // Employee without manageRules cannot trigger digest sweep
+      const empDeny = await api('/api/reports/digest/sweep', 'POST', auth(sarahToken), {});
+      assert.equal(empDeny.status, 403);
+
+      const saved = await api('/api/alerts', 'PATCH', auth(managerToken), {
+        enabled: true,
+        provider: 'slack',
+        webhookUrl: `http://127.0.0.1:${port}/digest-hook`,
+        notifyOnHighPriority: true,
+        notifyOnEscalation: true,
+        notifyOnDispatch: false,
+        autoDigestEnabled: true,
+        autoDigestIntervalHours: 8,
+        autoDigestPeriodHours: 24,
+      });
+      assert.equal(saved.status, 200);
+      assert.equal(saved.data.autoDigestEnabled, true);
+      assert.equal(saved.data.autoDigestIntervalHours, 8);
+
+      // First sweep dispatches immediately since lastDigestDispatchedAt is null
+      const firstSweep = await api('/api/reports/digest/sweep', 'POST', auth(managerToken), {});
+      assert.equal(firstSweep.status, 200);
+      assert.equal(firstSweep.data.dispatched, true);
+      assert.equal(firstSweep.data.reason, 'sent');
+      assert.equal(captured.length, 1);
+
+      // Immediate second sweep respects 8h cooldown
+      const secondSweep = await api('/api/reports/digest/sweep', 'POST', auth(managerToken), {});
+      assert.equal(secondSweep.status, 200);
+      assert.equal(secondSweep.data.dispatched, false);
+      assert.equal(secondSweep.data.reason, 'not_due_yet');
+      assert.equal(captured.length, 1);
+
+      // Disable scheduled digest afterwards to keep local alerts clean
+      await api('/api/alerts', 'PATCH', auth(managerToken), {
+        enabled: false,
+        provider: 'slack',
+        webhookUrl: '',
+        notifyOnHighPriority: true,
+        notifyOnEscalation: true,
+        notifyOnDispatch: false,
+        autoDigestEnabled: false,
+        autoDigestIntervalHours: 24,
+        autoDigestPeriodHours: 24,
+      });
+    } finally {
+      srv.close();
+    }
+  });
 });

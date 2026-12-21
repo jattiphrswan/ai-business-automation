@@ -107,6 +107,9 @@ const alertsSchema = z.object({
   notifyOnHighPriority: z.boolean(),
   notifyOnEscalation: z.boolean(),
   notifyOnDispatch: z.boolean(),
+  autoDigestEnabled: z.boolean().optional(),
+  autoDigestIntervalHours: z.number().int().min(1).max(168).optional(),
+  autoDigestPeriodHours: z.number().int().min(1).max(168).optional(),
 });
 
 const assignSchema = z.object({
@@ -1252,6 +1255,82 @@ app.post('/api/reports/digest/send', wrap(async (req, res) => {
   res.json({ digest, alertDispatched, ...(error ? { error } : {}) });
 }));
 
+async function maybeDispatchScheduledDigest(store, nowMs = Date.now(), actor = 'Scheduled Digest Monitor') {
+  const alerts = store.alerts || DEFAULT_ALERTS;
+  if (!alerts.enabled || !alerts.autoDigestEnabled || !alerts.webhookUrl) {
+    return { dispatched: false, reason: 'disabled_or_unconfigured', nextDueAt: null };
+  }
+
+  const intervalHours = Math.max(1, Math.min(168, Number(alerts.autoDigestIntervalHours || 24)));
+  const intervalMs = intervalHours * 3600 * 1000;
+  const lastMs = alerts.lastDigestDispatchedAt ? Date.parse(alerts.lastDigestDispatchedAt) : 0;
+  const nextDueMs = lastMs > 0 ? lastMs + intervalMs : nowMs;
+  if (lastMs > 0 && nowMs < nextDueMs) {
+    return {
+      dispatched: false,
+      reason: 'not_due_yet',
+      nextDueAt: new Date(nextDueMs).toISOString(),
+    };
+  }
+
+  const systemUser = { id: 'system-digest', name: actor, role: 'admin', active: true, permissions: { viewAllTickets: true } };
+  const digest = buildOperationsDigest(store, systemUser, alerts.autoDigestPeriodHours || 24);
+  const result = await sendAlertNotification(alerts, 'operations_digest', {
+    message: digest.markdownSummary,
+    periodHours: digest.periodHours,
+  }, true);
+
+  if (!result.sent) {
+    return {
+      dispatched: false,
+      reason: result.error || 'webhook_failed',
+      nextDueAt: new Date(nextDueMs).toISOString(),
+      digest,
+    };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  store.alerts = { ...alerts, lastDigestDispatchedAt: nowIso };
+  pushNotification(store, {
+    type: 'digest_dispatched',
+    severity: 'info',
+    title: `Scheduled ${digest.periodHours}h Operations Digest sent`,
+    body: `Delivered automated team briefing to ${alerts.provider}`,
+    assignee: null,
+    actor,
+  });
+  logAudit(store, 'operations_digest_auto_dispatched', 'operations-digest', {
+    periodHours: digest.periodHours,
+    intervalHours,
+    provider: alerts.provider,
+    actor,
+    role: 'system',
+  });
+
+  return {
+    dispatched: true,
+    reason: 'sent',
+    nextDueAt: new Date(nowMs + intervalMs).toISOString(),
+    digest,
+  };
+}
+
+app.post('/api/reports/digest/sweep', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageRules', res, 'Rule management permission is required to trigger digest sweeps.')) return;
+  if (denyIfMissingPerm(user, 'viewAnalytics', res, 'Analytics permission is required for operations digests.')) return;
+
+  const nowMs = Date.now();
+  const result = await maybeDispatchScheduledDigest(store, nowMs, `${user.name} (Digest Sweep)`);
+  if (result.dispatched) {
+    await writeStore(store);
+    broadcastSync('settings_updated', { actor: user.name });
+  }
+  res.json({ checkedAt: new Date(nowMs).toISOString(), ...result });
+}));
+
 // Inquiries & Contacts & Audit (Protected & Scoped by Permissions)
 app.get('/api/inquiries', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -1904,10 +1983,17 @@ app.patch('/api/alerts', wrap(async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid alert configuration', issues: parsed.error.flatten() });
   }
-  store.alerts = parsed.data;
+  const existingLastDigest = store.alerts?.lastDigestDispatchedAt || null;
+  store.alerts = {
+    ...DEFAULT_ALERTS,
+    ...parsed.data,
+    lastDigestDispatchedAt: existingLastDigest,
+  };
   logAudit(store, 'alerts_updated', 'alerts-config', {
-    enabled: parsed.data.enabled,
-    provider: parsed.data.provider,
+    enabled: store.alerts.enabled,
+    provider: store.alerts.provider,
+    autoDigestEnabled: Boolean(store.alerts.autoDigestEnabled),
+    autoDigestIntervalHours: store.alerts.autoDigestIntervalHours,
     actor: user.name,
     role: user.role,
   });
@@ -2083,7 +2169,8 @@ async function runAutoSlaMonitorSweep() {
         role: 'system',
       });
     }
-    if (wokenCount > 0 || newlyBreached.length > 0) {
+    const digestSweep = await maybeDispatchScheduledDigest(store, nowMs, 'Scheduled Digest Monitor');
+    if (wokenCount > 0 || newlyBreached.length > 0 || digestSweep.dispatched) {
       await writeStore(store);
       broadcastSync(wokenCount > 0 ? 'inquiries_updated' : 'settings_updated', { actor: 'sla-monitor' });
     }
