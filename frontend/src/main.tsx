@@ -446,6 +446,9 @@ function App() {
   const [templates, setTemplates] = useState<ResponseTemplate[]>(DEFAULT_TEMPLATES);
   const [newTemplate, setNewTemplate] = useState({ name: '', category: 'general', text: '' });
   const [savingTemplate, setSavingTemplate] = useState(false);
+  const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
+  const [templateDraft, setTemplateDraft] = useState({ name: '', category: 'general', text: '' });
+  const [updatingTemplate, setUpdatingTemplate] = useState(false);
   const [knowledgeArticles, setKnowledgeArticles] = useState<KnowledgeArticle[]>([]);
   const [newKnowledge, setNewKnowledge] = useState({ title: '', category: 'general', keywordsText: '', content: '' });
   const [savingKnowledge, setSavingKnowledge] = useState(false);
@@ -473,6 +476,46 @@ function App() {
     }[]
   >([]);
   const [savingMacro, setSavingMacro] = useState(false);
+  const [editingMacroId, setEditingMacroId] = useState<string | null>(null);
+  const [updatingMacro, setUpdatingMacro] = useState(false);
+  const [macroDraft, setMacroDraft] = useState<{
+    name: string;
+    description: string;
+    replyTemplate: string;
+    assignTo: string;
+    addNote: string;
+    action: 'none' | 'approve' | 'send' | 'send_and_archive' | 'archive';
+  }>({
+    name: '',
+    description: '',
+    replyTemplate: '',
+    assignTo: '',
+    addNote: '',
+    action: 'none',
+  });
+  const [editingPlaybookId, setEditingPlaybookId] = useState<string | null>(null);
+  const [updatingPlaybook, setUpdatingPlaybook] = useState(false);
+  const [playbookDraft, setPlaybookDraft] = useState<{
+    name: string;
+    matchField: 'text' | 'category' | 'channel' | 'email_domain';
+    matchOperator: 'contains' | 'equals';
+    matchValue: string;
+    setPriority: '' | 'high' | 'normal';
+    forceApproval: boolean;
+    assignTo: string;
+    upgradeContactTier: '' | 'enterprise' | 'vip';
+    addNote: string;
+  }>({
+    name: '',
+    matchField: 'text',
+    matchOperator: 'contains',
+    matchValue: '',
+    setPriority: '',
+    forceApproval: false,
+    assignTo: '',
+    upgradeContactTier: '',
+    addNote: '',
+  });
   const [runningMacroFor, setRunningMacroFor] = useState<string | null>(null);
   const [selectedMacroByTicket, setSelectedMacroByTicket] = useState<Record<string, string>>({});
   const [newMacro, setNewMacro] = useState<{
@@ -2317,6 +2360,36 @@ function App() {
     }
   }
 
+  function handleStartEditTemplate(tmpl: ResponseTemplate) {
+    setEditingTemplateId(tmpl.id);
+    setTemplateDraft({
+      name: tmpl.name,
+      category: tmpl.category || 'general',
+      text: tmpl.text,
+    });
+  }
+
+  async function handleSaveTemplateEdit(id: string) {
+    if (!hasPerm('editDrafts')) return;
+    setUpdatingTemplate(true);
+    try {
+      const res = await fetch(`${API}/api/templates/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(templateDraft),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update response template.');
+      setTemplates(data);
+      setEditingTemplateId(null);
+      setFeedback({ text: 'Quick response template updated.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setUpdatingTemplate(false);
+    }
+  }
+
   // Knowledge Base CRUD (Policy Grounding for AI Drafts)
   async function handleCreateKnowledge(e: React.FormEvent) {
     e.preventDefault();
@@ -2518,6 +2591,54 @@ function App() {
     }
   }
 
+  function handleStartEditPlaybook(pb: AutomationPlaybook) {
+    setEditingPlaybookId(pb.id);
+    setPlaybookDraft({
+      name: pb.name,
+      matchField: pb.matchField,
+      matchOperator: pb.matchOperator,
+      matchValue: pb.matchValue,
+      setPriority: pb.actions.setPriority || '',
+      forceApproval: Boolean(pb.actions.forceApproval),
+      assignTo: pb.actions.assignTo || '',
+      upgradeContactTier: pb.actions.upgradeContactTier || '',
+      addNote: pb.actions.addNote || '',
+    });
+  }
+
+  async function handleSavePlaybookEdit(id: string) {
+    if (!hasPerm('manageRules')) return;
+    setUpdatingPlaybook(true);
+    try {
+      const res = await fetch(`${API}/api/playbooks/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({
+          name: playbookDraft.name,
+          matchField: playbookDraft.matchField,
+          matchOperator: playbookDraft.matchOperator,
+          matchValue: playbookDraft.matchValue,
+          actions: {
+            setPriority: playbookDraft.setPriority,
+            forceApproval: playbookDraft.forceApproval,
+            assignTo: playbookDraft.assignTo,
+            upgradeContactTier: playbookDraft.upgradeContactTier,
+            addNote: playbookDraft.addNote,
+          },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update playbook.');
+      setPlaybooks(data);
+      setEditingPlaybookId(null);
+      setFeedback({ text: 'Automation playbook updated cleanly.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setUpdatingPlaybook(false);
+    }
+  }
+
   async function handleRunPlaybookSimulation(e?: React.FormEvent) {
     e?.preventDefault();
     if (!hasPerm('manageRules')) return;
@@ -2576,6 +2697,39 @@ function App() {
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  function handleStartEditMacro(m: (typeof macros)[number]) {
+    setEditingMacroId(m.id);
+    setMacroDraft({
+      name: m.name,
+      description: m.description || '',
+      replyTemplate: m.replyTemplate || '',
+      assignTo: m.assignTo || '',
+      addNote: m.addNote || '',
+      action: m.action,
+    });
+  }
+
+  async function handleSaveMacroEdit(id: string) {
+    if (!hasPerm('manageRules')) return;
+    setUpdatingMacro(true);
+    try {
+      const res = await fetch(`${API}/api/macros/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(macroDraft),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update support macro.');
+      setMacros(data);
+      setEditingMacroId(null);
+      setFeedback({ text: 'Support macro updated cleanly.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setUpdatingMacro(false);
     }
   }
 
@@ -5001,44 +5155,167 @@ function App() {
                 <div className="templates-list">
                   {playbooks.map((pb) => (
                     <div className="template-row" key={pb.id}>
-                      <div className="template-row-main">
-                        <div className="template-row-head">
-                          <strong>{pb.name}</strong>
-                          <span className="tag category">
-                            IF {pb.matchField} {pb.matchOperator} &quot;{pb.matchValue}&quot;
-                          </span>
-                          <span className="tag engine">{pb.hitCount || 0} runs</span>
-                          {!pb.enabled && <span className="status-chip rejected">Paused</span>}
+                      {editingPlaybookId === pb.id ? (
+                        <div className="template-row-main kb-edit-inline">
+                          <div className="create-user-grid">
+                            <div className="form-group">
+                              <label>Playbook Name</label>
+                              <input
+                                type="text"
+                                value={playbookDraft.name}
+                                onChange={(e) => setPlaybookDraft({ ...playbookDraft, name: e.target.value })}
+                              />
+                            </div>
+                            <div className="form-group">
+                              <label>Match Field</label>
+                              <select
+                                value={playbookDraft.matchField}
+                                onChange={(e) =>
+                                  setPlaybookDraft({
+                                    ...playbookDraft,
+                                    matchField: e.target.value as 'text' | 'category' | 'channel' | 'email_domain',
+                                  })
+                                }
+                              >
+                                <option value="text">Subject / Body Text</option>
+                                <option value="category">AI Category</option>
+                                <option value="channel">Channel</option>
+                                <option value="email_domain">Sender Domain</option>
+                              </select>
+                            </div>
+                            <div className="form-group">
+                              <label>Operator</label>
+                              <select
+                                value={playbookDraft.matchOperator}
+                                onChange={(e) =>
+                                  setPlaybookDraft({
+                                    ...playbookDraft,
+                                    matchOperator: e.target.value as 'contains' | 'equals',
+                                  })
+                                }
+                              >
+                                <option value="contains">Contains</option>
+                                <option value="equals">Equals</option>
+                              </select>
+                            </div>
+                            <div className="form-group">
+                              <label>Match Value</label>
+                              <input
+                                type="text"
+                                value={playbookDraft.matchValue}
+                                onChange={(e) => setPlaybookDraft({ ...playbookDraft, matchValue: e.target.value })}
+                              />
+                            </div>
+                            <div className="form-group">
+                              <label>Priority Action</label>
+                              <select
+                                value={playbookDraft.setPriority}
+                                onChange={(e) =>
+                                  setPlaybookDraft({
+                                    ...playbookDraft,
+                                    setPriority: e.target.value as '' | 'high' | 'normal',
+                                  })
+                                }
+                              >
+                                <option value="">Keep AI Priority</option>
+                                <option value="high">High Priority</option>
+                                <option value="normal">Normal Priority</option>
+                              </select>
+                            </div>
+                            <div className="form-group">
+                              <label>Assign Owner</label>
+                              <select
+                                value={playbookDraft.assignTo}
+                                onChange={(e) => setPlaybookDraft({ ...playbookDraft, assignTo: e.target.value })}
+                              >
+                                <option value="">Default Auto-Route</option>
+                                {teamOperatorNames.map((op) => (
+                                  <option key={op} value={op}>
+                                    {op}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                          <div className="kb-edit-actions">
+                            <label className="rule-toggle" style={{ marginTop: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={playbookDraft.forceApproval}
+                                onChange={(e) =>
+                                  setPlaybookDraft({ ...playbookDraft, forceApproval: e.target.checked })
+                                }
+                              />
+                              <span>Force human approval</span>
+                            </label>
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={updatingPlaybook}
+                              onClick={() => void handleSavePlaybookEdit(pb.id)}
+                            >
+                              <Save size={13} />
+                              <span>{updatingPlaybook ? 'Saving...' : 'Save Playbook'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => setEditingPlaybookId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
-                        <p>
-                          {[
-                            pb.actions.setPriority ? `Priority: ${pb.actions.setPriority}` : '',
-                            pb.actions.forceApproval ? 'Force Approval' : '',
-                            pb.actions.assignTo ? `Assign: ${pb.actions.assignTo}` : '',
-                            pb.actions.upgradeContactTier ? `Tier -> ${pb.actions.upgradeContactTier.toUpperCase()}` : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' · ') || 'Custom trigger active'}
-                        </p>
-                      </div>
-                      {hasPerm('manageRules') && (
-                        <div className="rules-actions">
-                          <button
-                            type="button"
-                            className="btn-edit-draft"
-                            onClick={() => void handleTogglePlaybook(pb.id, !pb.enabled)}
-                          >
-                            <span>{pb.enabled ? 'Pause' : 'Enable'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-edit-draft"
-                            onClick={() => void handleDeletePlaybook(pb.id)}
-                          >
-                            <Trash2 size={13} />
-                            <span>Delete</span>
-                          </button>
-                        </div>
+                      ) : (
+                        <>
+                          <div className="template-row-main">
+                            <div className="template-row-head">
+                              <strong>{pb.name}</strong>
+                              <span className="tag category">
+                                IF {pb.matchField} {pb.matchOperator} &quot;{pb.matchValue}&quot;
+                              </span>
+                              <span className="tag engine">{pb.hitCount || 0} runs</span>
+                              {!pb.enabled && <span className="status-chip rejected">Paused</span>}
+                            </div>
+                            <p>
+                              {[
+                                pb.actions.setPriority ? `Priority: ${pb.actions.setPriority}` : '',
+                                pb.actions.forceApproval ? 'Force Approval' : '',
+                                pb.actions.assignTo ? `Assign: ${pb.actions.assignTo}` : '',
+                                pb.actions.upgradeContactTier ? `Tier -> ${pb.actions.upgradeContactTier.toUpperCase()}` : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || 'Custom trigger active'}
+                            </p>
+                          </div>
+                          {hasPerm('manageRules') && (
+                            <div className="rules-actions">
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => handleStartEditPlaybook(pb)}
+                              >
+                                <Edit3 size={13} />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => void handleTogglePlaybook(pb.id, !pb.enabled)}
+                              >
+                                <span>{pb.enabled ? 'Pause' : 'Enable'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => void handleDeletePlaybook(pb.id)}
+                              >
+                                <Trash2 size={13} />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   ))}
@@ -5294,24 +5571,117 @@ function App() {
                 <div className="templates-list">
                   {macros.map((m) => (
                     <div className="template-row" key={m.id}>
-                      <div className="template-row-main">
-                        <div className="template-row-head">
-                          <strong>{m.name}</strong>
-                          <span className="tag category">{m.action.replaceAll('_', ' ')}</span>
-                          <span className="tag engine">{m.hitCount || 0} runs</span>
-                          {m.assignTo && <span className="tag">Assign: {m.assignTo}</span>}
+                      {editingMacroId === m.id ? (
+                        <div className="template-row-main kb-edit-inline">
+                          <div className="create-user-grid">
+                            <div className="form-group">
+                              <label>Macro Name</label>
+                              <input
+                                type="text"
+                                value={macroDraft.name}
+                                onChange={(e) => setMacroDraft({ ...macroDraft, name: e.target.value })}
+                              />
+                            </div>
+                            <div className="form-group">
+                              <label>Description</label>
+                              <input
+                                type="text"
+                                value={macroDraft.description}
+                                onChange={(e) => setMacroDraft({ ...macroDraft, description: e.target.value })}
+                              />
+                            </div>
+                            <div className="form-group">
+                              <label>Assign Owner</label>
+                              <select
+                                value={macroDraft.assignTo}
+                                onChange={(e) => setMacroDraft({ ...macroDraft, assignTo: e.target.value })}
+                              >
+                                <option value="">Keep Owner</option>
+                                {teamOperatorNames.map((op) => (
+                                  <option key={op} value={op}>
+                                    {op}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="form-group">
+                              <label>Workflow Action</label>
+                              <select
+                                value={macroDraft.action}
+                                onChange={(e) =>
+                                  setMacroDraft({
+                                    ...macroDraft,
+                                    action: e.target.value as 'none' | 'approve' | 'send' | 'send_and_archive' | 'archive',
+                                  })
+                                }
+                              >
+                                <option value="none">Apply Draft / Note / Owner Only</option>
+                                <option value="approve">Approve Draft</option>
+                                <option value="send">Send Approved Reply</option>
+                                <option value="send_and_archive">Send &amp; Archive</option>
+                                <option value="archive">Archive Ticket</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div className="form-group">
+                            <label>Reply Draft Text</label>
+                            <textarea
+                              rows={2}
+                              value={macroDraft.replyTemplate}
+                              onChange={(e) => setMacroDraft({ ...macroDraft, replyTemplate: e.target.value })}
+                            />
+                          </div>
+                          <div className="kb-edit-actions">
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={updatingMacro}
+                              onClick={() => void handleSaveMacroEdit(m.id)}
+                            >
+                              <Save size={13} />
+                              <span>{updatingMacro ? 'Saving...' : 'Save Macro'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => setEditingMacroId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
-                        <p>{m.description || m.replyTemplate || m.addNote || 'Multi-action automation bundle'}</p>
-                      </div>
-                      {hasPerm('manageRules') && (
-                        <button
-                          type="button"
-                          className="btn-edit-draft"
-                          onClick={() => void handleDeleteMacro(m.id)}
-                        >
-                          <Trash2 size={13} />
-                          <span>Delete</span>
-                        </button>
+                      ) : (
+                        <>
+                          <div className="template-row-main">
+                            <div className="template-row-head">
+                              <strong>{m.name}</strong>
+                              <span className="tag category">{m.action.replaceAll('_', ' ')}</span>
+                              <span className="tag engine">{m.hitCount || 0} runs</span>
+                              {m.assignTo && <span className="tag">Assign: {m.assignTo}</span>}
+                            </div>
+                            <p>{m.description || m.replyTemplate || m.addNote || 'Multi-action automation bundle'}</p>
+                          </div>
+                          {hasPerm('manageRules') && (
+                            <div className="rules-actions">
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => handleStartEditMacro(m)}
+                              >
+                                <Edit3 size={13} />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => void handleDeleteMacro(m.id)}
+                              >
+                                <Trash2 size={13} />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   ))}
@@ -5382,23 +5752,92 @@ function App() {
                 <div className="templates-list">
                   {templates.map((tmpl) => (
                     <div className="template-row" key={tmpl.id}>
-                      <div className="template-row-main">
-                        <div className="template-row-head">
-                          <strong>{tmpl.name}</strong>
-                          <span className="tag category">{tmpl.category || 'general'}</span>
+                      {editingTemplateId === tmpl.id ? (
+                        <div className="template-row-main kb-edit-inline">
+                          <div className="sla-inputs">
+                            <div className="form-group">
+                              <label>Template Label</label>
+                              <input
+                                type="text"
+                                value={templateDraft.name}
+                                onChange={(e) => setTemplateDraft({ ...templateDraft, name: e.target.value })}
+                              />
+                            </div>
+                            <div className="form-group">
+                              <label>Category Tag</label>
+                              <select
+                                value={templateDraft.category}
+                                onChange={(e) => setTemplateDraft({ ...templateDraft, category: e.target.value })}
+                              >
+                                {ALL_CATEGORIES.map((cat) => (
+                                  <option key={cat} value={cat}>
+                                    {cat.toUpperCase()}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                          <div className="form-group">
+                            <label>Response Body</label>
+                            <textarea
+                              rows={2}
+                              value={templateDraft.text}
+                              onChange={(e) => setTemplateDraft({ ...templateDraft, text: e.target.value })}
+                            />
+                          </div>
+                          <div className="kb-edit-actions">
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              disabled={updatingTemplate}
+                              onClick={() => void handleSaveTemplateEdit(tmpl.id)}
+                            >
+                              <Save size={13} />
+                              <span>{updatingTemplate ? 'Saving...' : 'Save Template'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => setEditingTemplateId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
-                        <p>{tmpl.text}</p>
-                      </div>
-                      {hasPerm('manageRules') && (
-                        <button
-                          type="button"
-                          className="btn-edit-draft"
-                          onClick={() => void handleDeleteTemplate(tmpl.id)}
-                          title="Delete template"
-                        >
-                          <Trash2 size={13} />
-                          <span>Delete</span>
-                        </button>
+                      ) : (
+                        <>
+                          <div className="template-row-main">
+                            <div className="template-row-head">
+                              <strong>{tmpl.name}</strong>
+                              <span className="tag category">{tmpl.category || 'general'}</span>
+                            </div>
+                            <p>{tmpl.text}</p>
+                          </div>
+                          <div className="kb-row-actions">
+                            {hasPerm('editDrafts') && (
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => handleStartEditTemplate(tmpl)}
+                                title="Edit template"
+                              >
+                                <Edit3 size={13} />
+                                <span>Edit</span>
+                              </button>
+                            )}
+                            {hasPerm('manageRules') && (
+                              <button
+                                type="button"
+                                className="btn-edit-draft"
+                                onClick={() => void handleDeleteTemplate(tmpl.id)}
+                                title="Delete template"
+                              >
+                                <Trash2 size={13} />
+                                <span>Delete</span>
+                              </button>
+                            )}
+                          </div>
+                        </>
                       )}
                     </div>
                   ))}

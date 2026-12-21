@@ -1853,4 +1853,68 @@ describe('FlowPilot Backend Integration Suite', () => {
     const afterRes = await api('/api/inquiries', 'GET', auth(managerToken));
     assert.equal(afterRes.data.length, beforeCount);
   });
+
+  it('edits Playbooks, Support Macros, and Response Templates in-place with RBAC enforcement', async () => {
+    // 1. Playbook in-place edit (condition + action)
+    const pbCreate = await api('/api/playbooks', 'POST', auth(managerToken), {
+      name: 'Temp VIP Esc',
+      matchField: 'text',
+      matchOperator: 'contains',
+      matchValue: 'urgent',
+      actions: { setPriority: 'high', forceApproval: true },
+    });
+    assert.equal(pbCreate.status, 201);
+    const pbId = pbCreate.data[0].id;
+
+    const pbEdit = await api(`/api/playbooks/${pbId}`, 'PATCH', auth(managerToken), {
+      name: 'Updated Security Rule',
+      matchField: 'channel',
+      matchOperator: 'equals',
+      matchValue: 'stripe_webhook',
+      actions: { setPriority: 'high', forceApproval: true, assignTo: 'Sarah Chen (Billing)' },
+    });
+    assert.equal(pbEdit.status, 200);
+    const editedPb = pbEdit.data.find((p) => p.id === pbId);
+    assert.equal(editedPb.name, 'Updated Security Rule');
+    assert.equal(editedPb.matchField, 'channel');
+    assert.equal(editedPb.actions.assignTo, 'Sarah Chen (Billing)');
+
+    // 2. Macro in-place edit (RBAC + preserves fields cleanly)
+    const macrosList = await api('/api/macros', 'GET', auth(managerToken));
+    const macroId = macrosList.data[0].id;
+    const empMacroDeny = await api(`/api/macros/${macroId}`, 'PATCH', auth(sarahToken), {
+      name: 'Blocked Macro Edit',
+      action: 'approve',
+    });
+    assert.equal(empMacroDeny.status, 403);
+
+    const macroEdit = await api(`/api/macros/${macroId}`, 'PATCH', auth(managerToken), {
+      name: 'Updated Billing Escalation',
+      description: 'Updated macro workflow',
+      replyTemplate: 'Hi {{name}}, updated review in progress.',
+      assignTo: 'Sarah Chen (Billing)',
+      addNote: 'Escalated cleanly.',
+      action: 'approve',
+    });
+    assert.equal(macroEdit.status, 200);
+    assert.equal(macroEdit.data.find((m) => m.id === macroId).name, 'Updated Billing Escalation');
+
+    // 3. Response Template in-place edit (editDrafts allowed for employee, denied for auditor)
+    const tpls = await api('/api/templates', 'GET', auth(sarahToken));
+    const tplId = tpls.data[0].id;
+    const auditorTplDeny = await api(`/api/templates/${tplId}`, 'PATCH', auth(auditorToken), {
+      name: 'Auditor Edit Blocked',
+      category: 'general',
+      text: 'This update must be blocked by RBAC.',
+    });
+    assert.equal(auditorTplDeny.status, 403);
+
+    const tplEdit = await api(`/api/templates/${tplId}`, 'PATCH', auth(sarahToken), {
+      name: '✅ Updated Template',
+      category: 'billing',
+      text: 'Hello {{name}}, we have reviewed "{{subject}}" and issued an updated confirmation.',
+    });
+    assert.equal(tplEdit.status, 200);
+    assert.equal(tplEdit.data.find((t) => t.id === tplId).name, '✅ Updated Template');
+  });
 });

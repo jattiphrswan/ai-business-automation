@@ -1547,9 +1547,18 @@ app.patch('/api/playbooks/:id', wrap(async (req, res) => {
   const pb = (store.playbooks || []).find((p) => p.id === req.params.id);
   if (!pb) return res.status(404).json({ error: 'Playbook not found' });
 
-  if (typeof req.body?.enabled === 'boolean') {
-    pb.enabled = req.body.enabled;
+  const parsed = playbookSchema.partial().safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid playbook update', issues: parsed.error.flatten() });
   }
+  const d = parsed.data;
+  if (d.name !== undefined) pb.name = d.name;
+  if (d.enabled !== undefined) pb.enabled = d.enabled;
+  if (d.matchField !== undefined) pb.matchField = d.matchField;
+  if (d.matchOperator !== undefined) pb.matchOperator = d.matchOperator;
+  if (d.matchValue !== undefined) pb.matchValue = d.matchValue;
+  if (d.actions !== undefined) pb.actions = { ...(pb.actions || {}), ...d.actions };
+
   logAudit(store, 'playbook_updated', pb.id, {
     name: pb.name,
     enabled: pb.enabled,
@@ -1667,6 +1676,39 @@ app.post('/api/macros', wrap(async (req, res) => {
   res.status(201).json(store.macros);
 }));
 
+app.patch('/api/macros/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Editing support macros requires rules permission.')) {
+    return;
+  }
+
+  const parsed = macroSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid macro configuration', issues: parsed.error.flatten() });
+  }
+  const d = parsed.data;
+  if (!d.replyTemplate && !d.assignTo && !d.addNote && d.action === 'none') {
+    return res.status(400).json({ error: 'Macro must include at least one action (draft, assignment, note, or status).' });
+  }
+
+  const { store, user } = auth;
+  const macro = (store.macros || []).find((m) => m.id === req.params.id);
+  if (!macro) return res.status(404).json({ error: 'Macro not found' });
+
+  macro.name = d.name;
+  macro.description = d.description;
+  macro.replyTemplate = d.replyTemplate;
+  macro.assignTo = d.assignTo;
+  macro.addNote = d.addNote;
+  macro.action = d.action;
+
+  logAudit(store, 'macro_updated', macro.id, { name: macro.name, actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.macros);
+}));
+
 app.delete('/api/macros/:id', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
@@ -1702,6 +1744,29 @@ app.post('/api/templates', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('settings_updated', { actor: user.name });
   res.status(201).json(store.templates);
+}));
+
+app.patch('/api/templates/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'editDrafts', res, 'Editing response templates requires draft permission.')) return;
+
+  const parsed = templateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid template fields', issues: parsed.error.flatten() });
+  }
+  const { store, user } = auth;
+  const tpl = (store.templates || []).find((t) => t.id === req.params.id);
+  if (!tpl) return res.status(404).json({ error: 'Template not found' });
+
+  tpl.name = parsed.data.name;
+  tpl.category = parsed.data.category;
+  tpl.text = parsed.data.text;
+
+  logAudit(store, 'template_updated', tpl.id, { name: tpl.name, category: tpl.category, actor: user.name, role: user.role });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.templates);
 }));
 
 app.delete('/api/templates/:id', wrap(async (req, res) => {
