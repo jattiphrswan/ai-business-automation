@@ -2057,4 +2057,69 @@ describe('FlowPilot Backend Integration Suite', () => {
     const body = await res.json();
     assert.equal(body.error, 'API route not found');
   });
+
+  it('edits outbound webhooks, rotates HMAC signing secrets, and retries failed deliveries cleanly', async () => {
+    let returnStatus = 503;
+    const deliveries = [];
+    const srv = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        deliveries.push({ sig: req.headers['x-flowpilot-signature'], event: req.headers['x-flowpilot-event'], raw });
+        res.writeHead(returnStatus, { 'Content-Type': 'application/json' });
+        res.end('{"status":"ok"}');
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+
+    try {
+      const created = await api('/api/outbound-webhooks', 'POST', auth(managerToken), {
+        name: 'Retryable Hook',
+        url: `http://127.0.0.1:${port}/hook`,
+        events: ['inquiry.created'],
+      });
+      assert.equal(created.status, 201);
+      const subId = created.data.created.id;
+      const oldSecret = created.data.created.signingSecret;
+
+      // Update name + events in place
+      const patched = await api(`/api/outbound-webhooks/${subId}`, 'PATCH', auth(managerToken), {
+        name: 'Updated Retryable Hook',
+        events: ['inquiry.created', 'inquiry.sent'],
+      });
+      assert.equal(patched.status, 200);
+      assert.equal(patched.data.find((s) => s.id === subId).name, 'Updated Retryable Hook');
+
+      // Rotate HMAC secret
+      const rotated = await api(`/api/outbound-webhooks/${subId}/rotate-secret`, 'POST', auth(managerToken), {});
+      assert.equal(rotated.status, 200);
+      const newSecret = rotated.data.signingSecret;
+      assert.ok(newSecret && newSecret !== oldSecret);
+
+      // Initial test ping fails with 503
+      const failedPing = await api(`/api/outbound-webhooks/${subId}/test`, 'POST', auth(managerToken), {});
+      assert.equal(failedPing.status, 200);
+      assert.equal(failedPing.data.delivery.ok, false);
+      assert.equal(failedPing.data.delivery.status, 503);
+      const failedLogId = failedPing.data.delivery.id;
+
+      // Downstream recovers -> retry succeeds cleanly with new HMAC signature
+      returnStatus = 200;
+      const retried = await api(`/api/outbound-webhooks/deliveries/${failedLogId}/retry`, 'POST', auth(managerToken), {});
+      assert.equal(retried.status, 200);
+      assert.equal(retried.data.delivery.ok, true);
+      assert.equal(retried.data.delivery.status, 200);
+
+      const latestRecv = deliveries[deliveries.length - 1];
+      const expectedSig = `sha256=${crypto.createHmac('sha256', newSecret).update(latestRecv.raw).digest('hex')}`;
+      const staleSig = `sha256=${crypto.createHmac('sha256', oldSecret).update(latestRecv.raw).digest('hex')}`;
+      assert.equal(latestRecv.sig, expectedSig);
+      assert.notEqual(latestRecv.sig, staleSig);
+
+      await api(`/api/outbound-webhooks/${subId}`, 'DELETE', auth(managerToken));
+    } finally {
+      srv.close();
+    }
+  });
 });

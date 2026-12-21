@@ -126,6 +126,7 @@ export async function dispatchOutboundEventWebhooks(store, eventName, data = {},
       status,
       ok,
       latencyMs: Date.now() - started,
+      payloadData: data,
       ...(error ? { error } : {}),
       at,
     };

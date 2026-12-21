@@ -689,6 +689,15 @@ function App() {
   const [savingOutboundHook, setSavingOutboundHook] = useState(false);
   const [revealedOutboundSecret, setRevealedOutboundSecret] = useState<string | null>(null);
   const [testingOutboundId, setTestingOutboundId] = useState<string | null>(null);
+  const [editingOutboundId, setEditingOutboundId] = useState<string | null>(null);
+  const [outboundDraft, setOutboundDraft] = useState<{ name: string; url: string; events: string[] }>({
+    name: '',
+    url: '',
+    events: [],
+  });
+  const [updatingOutboundId, setUpdatingOutboundId] = useState<string | null>(null);
+  const [rotatingOutboundId, setRotatingOutboundId] = useState<string | null>(null);
+  const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
 
   // Bulk batch selection state
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -2231,6 +2240,76 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setTestingOutboundId(null);
+    }
+  }
+
+  function handleStartEditOutboundWebhook(sub: (typeof outboundSubs)[number]) {
+    setEditingOutboundId(sub.id);
+    setOutboundDraft({ name: sub.name, url: sub.url, events: [...sub.events] });
+  }
+
+  async function handleSaveOutboundWebhookEdit(id: string) {
+    if (!hasPerm('manageWebhooks')) return;
+    setUpdatingOutboundId(id);
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(outboundDraft),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update webhook subscription.');
+      setOutboundSubs(data);
+      setEditingOutboundId(null);
+      setFeedback({ text: 'Outbound webhook subscription updated.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setUpdatingOutboundId(null);
+    }
+  }
+
+  async function handleRotateOutboundSecret(id: string) {
+    if (!hasPerm('manageWebhooks')) return;
+    setRotatingOutboundId(id);
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks/${id}/rotate-secret`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not rotate signing secret.');
+      setOutboundSubs(data.subscriptions || []);
+      if (data.signingSecret) setRevealedOutboundSecret(data.signingSecret);
+      setFeedback({ text: 'New HMAC-SHA256 signing secret generated and active.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRotatingOutboundId(null);
+    }
+  }
+
+  async function handleRetryOutboundDelivery(logId: string) {
+    if (!hasPerm('manageWebhooks')) return;
+    setRetryingDeliveryId(logId);
+    try {
+      const res = await fetch(`${API}/api/outbound-webhooks/deliveries/${logId}/retry`, {
+        method: 'POST',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Delivery retry failed.');
+      setOutboundDeliveries(data.recentDeliveries || []);
+      setFeedback({
+        text: data.delivery?.ok
+          ? `Retry succeeded cleanly (HTTP ${data.delivery.status}, ${data.delivery.latencyMs}ms).`
+          : `Retry failed (${data.delivery?.error || 'error'}).`,
+        type: data.delivery?.ok ? 'success' : 'error',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRetryingDeliveryId(null);
     }
   }
 
@@ -6365,43 +6444,126 @@ function App() {
               <div className="templates-list">
                 {outboundSubs.map((sub) => (
                   <div className="template-row" key={sub.id}>
-                    <div className="template-row-main">
-                      <div className="template-row-head">
-                        <strong>{sub.name}</strong>
-                        <span className="tag engine">{sub.signingSecretPreview || 'unsigned'}</span>
-                        {!sub.enabled && <span className="status-chip rejected">Paused</span>}
+                    {editingOutboundId === sub.id ? (
+                      <div className="template-row-main kb-edit-inline">
+                        <div className="sla-inputs">
+                          <div className="form-group">
+                            <label>Subscription Name</label>
+                            <input
+                              type="text"
+                              value={outboundDraft.name}
+                              onChange={(e) => setOutboundDraft({ ...outboundDraft, name: e.target.value })}
+                            />
+                          </div>
+                          <div className="form-group">
+                            <label>Target URL</label>
+                            <input
+                              type="url"
+                              value={outboundDraft.url}
+                              onChange={(e) => setOutboundDraft({ ...outboundDraft, url: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                        <div className="category-toggle-chips" style={{ marginBottom: 8 }}>
+                          {availableOutboundEvents.map((ev) => {
+                            const checked = outboundDraft.events.includes(ev);
+                            return (
+                              <label className="rule-toggle" key={ev}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setOutboundDraft((prev) => ({
+                                      ...prev,
+                                      events: checked
+                                        ? prev.events.filter((x) => x !== ev)
+                                        : [...prev.events, ev],
+                                    }))
+                                  }
+                                />
+                                <span>{ev}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                        <div className="kb-edit-actions">
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={updatingOutboundId === sub.id || outboundDraft.events.length === 0}
+                            onClick={() => void handleSaveOutboundWebhookEdit(sub.id)}
+                          >
+                            <Save size={13} />
+                            <span>{updatingOutboundId === sub.id ? 'Saving...' : 'Save Subscription'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setEditingOutboundId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       </div>
-                      <p>
-                        {sub.url} · Events: {sub.events.join(', ')}
-                      </p>
-                    </div>
-                    {hasPerm('manageWebhooks') && (
-                      <div className="rules-actions">
-                        <button
-                          type="button"
-                          className="btn-edit-draft"
-                          disabled={testingOutboundId === sub.id}
-                          onClick={() => void handleTestOutboundWebhook(sub.id)}
-                        >
-                          <Play size={13} />
-                          <span>{testingOutboundId === sub.id ? 'Pinging...' : 'Test Ping'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-edit-draft"
-                          onClick={() => void handleToggleOutboundWebhook(sub.id, !sub.enabled)}
-                        >
-                          <span>{sub.enabled ? 'Pause' : 'Enable'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-edit-draft"
-                          onClick={() => void handleDeleteOutboundWebhook(sub.id)}
-                        >
-                          <Trash2 size={13} />
-                          <span>Delete</span>
-                        </button>
-                      </div>
+                    ) : (
+                      <>
+                        <div className="template-row-main">
+                          <div className="template-row-head">
+                            <strong>{sub.name}</strong>
+                            <span className="tag engine">{sub.signingSecretPreview || 'unsigned'}</span>
+                            {!sub.enabled && <span className="status-chip rejected">Paused</span>}
+                          </div>
+                          <p>
+                            {sub.url} · Events: {sub.events.join(', ')}
+                          </p>
+                        </div>
+                        {hasPerm('manageWebhooks') && (
+                          <div className="rules-actions">
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              onClick={() => handleStartEditOutboundWebhook(sub)}
+                            >
+                              <Edit3 size={13} />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              disabled={rotatingOutboundId === sub.id}
+                              onClick={() => void handleRotateOutboundSecret(sub.id)}
+                              title="Generate a new HMAC signing secret"
+                            >
+                              <KeyRound size={13} />
+                              <span>{rotatingOutboundId === sub.id ? 'Rotating...' : 'Rotate Secret'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              disabled={testingOutboundId === sub.id}
+                              onClick={() => void handleTestOutboundWebhook(sub.id)}
+                            >
+                              <Play size={13} />
+                              <span>{testingOutboundId === sub.id ? 'Pinging...' : 'Test Ping'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              onClick={() => void handleToggleOutboundWebhook(sub.id, !sub.enabled)}
+                            >
+                              <span>{sub.enabled ? 'Pause' : 'Enable'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              onClick={() => void handleDeleteOutboundWebhook(sub.id)}
+                            >
+                              <Trash2 size={13} />
+                              <span>Delete</span>
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 ))}
@@ -6420,7 +6582,21 @@ function App() {
                           <span className="tag engine">{del.latencyMs}ms</span>
                           <span className="time-ago">{del.subscriptionName}</span>
                         </div>
-                        <span className="audit-time">{new Date(del.at).toLocaleString()}</span>
+                        <div className="rules-actions">
+                          {hasPerm('manageWebhooks') && (
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              disabled={retryingDeliveryId === del.id}
+                              onClick={() => void handleRetryOutboundDelivery(del.id)}
+                              title="Replay this outbound webhook delivery"
+                            >
+                              <RefreshCw size={12} />
+                              <span>{retryingDeliveryId === del.id ? 'Retrying...' : 'Retry'}</span>
+                            </button>
+                          )}
+                          <span className="audit-time">{new Date(del.at).toLocaleString()}</span>
+                        </div>
                       </div>
                       {del.error && <p className="webhook-log-error">{del.error}</p>}
                     </div>

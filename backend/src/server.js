@@ -3832,9 +3832,24 @@ app.patch('/api/outbound-webhooks/:id', wrap(async (req, res) => {
   const sub = (store.outboundWebhooks || []).find((s) => s.id === req.params.id);
   if (!sub) return res.status(404).json({ error: 'Webhook subscription not found' });
 
-  if (typeof req.body?.enabled === 'boolean') sub.enabled = req.body.enabled;
+  const updateSchema = outboundWebhookSchema
+    .omit({ signingSecret: true })
+    .extend({ enabled: z.boolean() })
+    .partial();
+  const parsed = updateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid webhook update', issues: parsed.error.flatten() });
+  }
+  const d = parsed.data;
+  if (d.name !== undefined) sub.name = d.name;
+  if (d.url !== undefined) sub.url = d.url;
+  if (d.events !== undefined) sub.events = d.events;
+  if (d.enabled !== undefined) sub.enabled = d.enabled;
+
   logAudit(store, 'outbound_webhook_updated', sub.id, {
     name: sub.name,
+    url: sub.url,
+    events: sub.events,
     enabled: sub.enabled,
     actor: user.name,
     role: user.role,
@@ -3842,6 +3857,64 @@ app.patch('/api/outbound-webhooks/:id', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('webhooks_updated', { actor: user.name });
   res.json((store.outboundWebhooks || []).map(maskOutboundSubscription));
+}));
+
+app.post('/api/outbound-webhooks/:id/rotate-secret', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required.')) return;
+
+  const sub = (store.outboundWebhooks || []).find((s) => s.id === req.params.id);
+  if (!sub) return res.status(404).json({ error: 'Webhook subscription not found' });
+
+  const newSecret = `whsec_${crypto.randomBytes(16).toString('hex')}`;
+  sub.signingSecret = newSecret;
+
+  logAudit(store, 'outbound_webhook_secret_rotated', sub.id, {
+    name: sub.name,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
+  res.json({
+    subscriptions: (store.outboundWebhooks || []).map(maskOutboundSubscription),
+    signingSecret: newSecret,
+  });
+}));
+
+app.post('/api/outbound-webhooks/deliveries/:logId/retry', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'manageWebhooks', res, 'Webhook management permission is required.')) return;
+
+  const logEntry = (store.outboundWebhookLogs || []).find((d) => d.id === req.params.logId);
+  if (!logEntry) return res.status(404).json({ error: 'Delivery log entry not found' });
+
+  const sub = (store.outboundWebhooks || []).find((s) => s.id === logEntry.subscriptionId);
+  if (!sub) return res.status(404).json({ error: 'Target webhook subscription no longer exists' });
+
+  const deliveries = await dispatchOutboundEventWebhooks(
+    store,
+    logEntry.event,
+    logEntry.payloadData || { retriedFromDeliveryId: logEntry.id },
+    { targetId: sub.id, force: true },
+  );
+  const delivery = deliveries[0];
+  logAudit(store, 'outbound_webhook_retried', sub.id, {
+    originalDeliveryId: logEntry.id,
+    retryDeliveryId: delivery?.id,
+    event: logEntry.event,
+    ok: Boolean(delivery?.ok),
+    status: delivery?.status || 0,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('webhooks_updated', { actor: user.name });
+  res.json({ delivery, recentDeliveries: store.outboundWebhookLogs || [] });
 }));
 
 app.delete('/api/outbound-webhooks/:id', wrap(async (req, res) => {
