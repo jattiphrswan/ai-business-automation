@@ -66,7 +66,9 @@ app.use(
       if (!origin || allowedOrigins.has(origin) || process.env.STRICT_CORS !== 'true') {
         return callback(null, true);
       }
-      return callback(new Error('Not allowed by CORS policy'));
+      const corsErr = new Error('Not allowed by CORS policy');
+      corsErr.status = 403;
+      return callback(corsErr);
     },
     credentials: true,
   })
@@ -3993,6 +3995,11 @@ app.post('/api/webhooks/incoming', async (req, res, next) => {
   }
 });
 
+// Structured JSON 404 for unknown API endpoints
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API route not found' });
+});
+
 // Serve built frontend static bundle in production (Render single-service deploy)
 const frontendDistDir = path.resolve(import.meta.dirname, '../../frontend/dist');
 if (fs.existsSync(path.join(frontendDistDir, 'index.html'))) {
@@ -4007,6 +4014,9 @@ if (fs.existsSync(path.join(frontendDistDir, 'index.html'))) {
 app.use((err, _req, res, _next) => {
   if (err?.type === 'entity.parse.failed' || err?.status === 400) {
     return res.status(400).json({ error: 'Invalid JSON request body' });
+  }
+  if (err?.status === 403) {
+    return res.status(403).json({ error: err.message || 'Forbidden' });
   }
   if (err?.status === 422) {
     return res.status(422).json({
@@ -4023,9 +4033,15 @@ initStore()
   .then(async () => {
     const initialStore = await readStore();
     scheduleAutoSlaMonitor(initialStore.rules || DEFAULT_RULES);
-    app.listen(port, () => {
+    const server = app.listen(port, () => {
       console.log(`FlowPilot API active at http://localhost:${port}`);
     });
+    const shutdown = () => {
+      if (slaMonitorTimer) clearInterval(slaMonitorTimer);
+      server.close(() => process.exit(0));
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
   })
   .catch((err) => {
     console.error('Failed to initialize storage:', err);

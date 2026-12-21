@@ -2047,4 +2047,14 @@ describe('FlowPilot Backend Integration Suite', () => {
       srv.close();
     }
   });
+
+  it('serves Helmet security headers and structured JSON 404 responses for unknown /api routes', async () => {
+    const res = await fetch(`${BASE}/api/non-existent-endpoint-check`, {
+      headers: auth(adminToken),
+    });
+    assert.equal(res.status, 404);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    const body = await res.json();
+    assert.equal(body.error, 'API route not found');
+  });
 });
