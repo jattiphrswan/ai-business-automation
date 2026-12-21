@@ -210,10 +210,14 @@ const outboundWebhookSchema = z.object({
 
 const bulkSchema = z.object({
   ids: z.array(z.string().min(1)).min(1, 'Select at least one inquiry').max(100),
-  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore', 'macro', 'tag']),
+  action: z.enum(['approve', 'send', 'assign', 'archive', 'restore', 'macro', 'tag', 'snooze', 'unsnooze', 'triage']),
   assignee: z.string().trim().max(80).optional(),
   macroId: z.string().trim().max(80).optional(),
   tag: z.string().trim().max(40).optional(),
+  snoozeMinutes: z.number().int().min(1).max(43200).optional(),
+  snoozeReason: z.string().trim().max(180).optional(),
+  category: z.enum(['billing', 'support', 'sales', 'account', 'general']).optional(),
+  priority: z.enum(['high', 'normal']).optional(),
 });
 
 const replySchema = z.object({
@@ -2773,6 +2777,35 @@ app.get('/api/inquiries/:id/activity', wrap(async (req, res) => {
   res.json({ inquiryId: inquiry.id, events });
 }));
 
+function applyTriageUpdate(store, inquiry, { category, priority }, now = new Date().toISOString()) {
+  const prevCategory = inquiry.classification?.category || 'general';
+  const prevPriority = inquiry.classification?.priority || 'normal';
+  const nextCategory = category || prevCategory;
+  const nextPriority = priority || prevPriority;
+
+  const rules = store.rules || DEFAULT_RULES;
+  const slaTargetHours = nextPriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  const createdMs = Date.parse(inquiry.createdAt) || Date.now();
+  const flaggedByCategory = Array.isArray(rules.alwaysFlagCategories) && rules.alwaysFlagCategories.includes(nextCategory);
+  const requiresApproval = Boolean(inquiry.classification?.requiresApproval || flaggedByCategory || nextPriority === 'high');
+
+  inquiry.classification = {
+    ...(inquiry.classification || {}),
+    category: nextCategory,
+    priority: nextPriority,
+    requiresApproval,
+    method: 'human-override',
+  };
+  if (requiresApproval && inquiry.status === 'draft_ready') {
+    inquiry.status = 'pending_approval';
+  }
+  inquiry.slaTargetHours = slaTargetHours;
+  inquiry.slaDeadline = new Date(createdMs + slaTargetHours * 3600 * 1000).toISOString();
+  inquiry.updatedAt = now;
+
+  return { prevCategory, prevPriority, nextCategory, nextPriority, slaTargetHours };
+}
+
 // Human-in-the-Loop Ticket Category & Priority Override
 app.patch('/api/inquiries/:id/triage', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2796,30 +2829,11 @@ app.patch('/api/inquiries/:id/triage', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Archived or dispatched tickets cannot be re-triaged.' });
   }
 
-  const prevCategory = inquiry.classification?.category || 'general';
-  const prevPriority = inquiry.classification?.priority || 'normal';
-  const nextCategory = parsed.data.category || prevCategory;
-  const nextPriority = parsed.data.priority || prevPriority;
-
-  const rules = store.rules || DEFAULT_RULES;
-  const slaTargetHours = nextPriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
-  const createdMs = Date.parse(inquiry.createdAt) || Date.now();
-  const flaggedByCategory = Array.isArray(rules.alwaysFlagCategories) && rules.alwaysFlagCategories.includes(nextCategory);
-  const requiresApproval = Boolean(inquiry.classification?.requiresApproval || flaggedByCategory || nextPriority === 'high');
-
-  inquiry.classification = {
-    ...(inquiry.classification || {}),
-    category: nextCategory,
-    priority: nextPriority,
-    requiresApproval,
-    method: 'human-override',
-  };
-  if (requiresApproval && inquiry.status === 'draft_ready') {
-    inquiry.status = 'pending_approval';
-  }
-  inquiry.slaTargetHours = slaTargetHours;
-  inquiry.slaDeadline = new Date(createdMs + slaTargetHours * 3600 * 1000).toISOString();
-  inquiry.updatedAt = new Date().toISOString();
+  const { prevCategory, prevPriority, nextCategory, nextPriority, slaTargetHours } = applyTriageUpdate(
+    store,
+    inquiry,
+    parsed.data,
+  );
 
   logAudit(store, 'ticket_triaged', inquiry.id, {
     from: { category: prevCategory, priority: prevPriority },
@@ -3400,7 +3414,17 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     return res.status(400).json({ error: 'Invalid bulk request', issues: parsed.error.flatten() });
   }
 
-  const { ids, action, assignee = '', macroId = '', tag = '' } = parsed.data;
+  const {
+    ids,
+    action,
+    assignee = '',
+    macroId = '',
+    tag = '',
+    snoozeMinutes = 60,
+    snoozeReason = '',
+    category,
+    priority,
+  } = parsed.data;
   const bulkPermMap = {
     approve: 'approveDrafts',
     send: 'dispatchEmails',
@@ -3409,6 +3433,9 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     restore: 'archiveTickets',
     macro: 'editDrafts',
     tag: 'editDrafts',
+    snooze: 'editDrafts',
+    unsnooze: 'editDrafts',
+    triage: 'editDrafts',
   };
   if (denyIfMissingPerm(user, bulkPermMap[action], res, `Missing permission (${bulkPermMap[action]}) for bulk ${action}.`)) {
     return;
@@ -3428,6 +3455,8 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
     if (normalizedBulkTag.length < 2) {
       return res.status(400).json({ error: 'Valid tag (min 2 characters) is required for bulk tagging.' });
     }
+  } else if (action === 'triage' && !category && !priority) {
+    return res.status(400).json({ error: 'Provide category or priority for bulk triage.' });
   }
 
   const now = new Date().toISOString();
@@ -3455,6 +3484,7 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       updatedIds.push(inquiry.id);
     } else if (action === 'archive' && !inquiry.archivedAt) {
       inquiry.archivedAt = now;
+      delete inquiry.snooze;
       inquiry.updatedAt = now;
       updatedIds.push(inquiry.id);
     } else if (action === 'restore' && inquiry.archivedAt) {
@@ -3471,6 +3501,22 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
         inquiry.updatedAt = now;
         updatedIds.push(inquiry.id);
       }
+    } else if (action === 'snooze' && !inquiry.archivedAt) {
+      inquiry.snooze = {
+        until: new Date(Date.now() + snoozeMinutes * 60000).toISOString(),
+        reason: snoozeReason,
+        snoozedBy: user.name,
+        snoozedAt: now,
+      };
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
+    } else if (action === 'unsnooze' && inquiry.snooze) {
+      delete inquiry.snooze;
+      inquiry.updatedAt = now;
+      updatedIds.push(inquiry.id);
+    } else if (action === 'triage' && !inquiry.archivedAt && inquiry.status !== 'sent') {
+      applyTriageUpdate(store, inquiry, { category, priority }, now);
+      updatedIds.push(inquiry.id);
     }
   }
 
@@ -3486,6 +3532,9 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       restore: 'bulk_restored',
       macro: 'bulk_macro_executed',
       tag: 'bulk_tagged',
+      snooze: 'bulk_snoozed',
+      unsnooze: 'bulk_unsnoozed',
+      triage: 'bulk_triaged',
     };
     logAudit(store, auditMap[action], 'bulk-batch', {
       count: updatedIds.length,
@@ -3493,6 +3542,8 @@ app.post('/api/inquiries/bulk', wrap(async (req, res) => {
       ...(action === 'assign' ? { assignee: assignee || 'unassigned' } : {}),
       ...(selectedMacro ? { macroId: selectedMacro.id, macroName: selectedMacro.name } : {}),
       ...(normalizedBulkTag ? { tag: normalizedBulkTag } : {}),
+      ...(action === 'snooze' ? { snoozeMinutes } : {}),
+      ...(action === 'triage' ? { category, priority } : {}),
       actor: user.name,
       role: user.role,
     });

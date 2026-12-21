@@ -1917,4 +1917,69 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(tplEdit.status, 200);
     assert.equal(tplEdit.data.find((t) => t.id === tplId).name, '✅ Updated Template');
   });
+
+  it('supports bulk snooze, bulk wake-up, and bulk triage with SLA recalculation and RBAC checks', async () => {
+    const b1 = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Bulk Triage 1',
+      email: 'bulk1@example.com',
+      subject: 'General profile question',
+      message: 'Where can I update our notification settings?',
+      channel: 'web_form',
+    });
+    const b2 = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Bulk Triage 2',
+      email: 'bulk2@example.com',
+      subject: 'Another routine question',
+      message: 'Checking workspace member permissions docs.',
+      channel: 'email',
+    });
+    assert.equal(b1.status, 201);
+    assert.equal(b2.status, 201);
+    const ids = [b1.data.id, b2.data.id];
+
+    // Auditor lacks editDrafts for bulk snooze or triage
+    const auditorDeny = await api('/api/inquiries/bulk', 'POST', auth(auditorToken), {
+      ids,
+      action: 'snooze',
+      snoozeMinutes: 60,
+    });
+    assert.equal(auditorDeny.status, 403);
+
+    // Bulk snooze for 4 hours
+    const bulkSnooze = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
+      ids,
+      action: 'snooze',
+      snoozeMinutes: 240,
+      snoozeReason: 'Batch maintenance hold',
+    });
+    assert.equal(bulkSnooze.status, 200);
+    assert.equal(bulkSnooze.data.processedCount, 2);
+
+    // Bulk wake-up clears snooze
+    const bulkWake = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
+      ids,
+      action: 'unsnooze',
+    });
+    assert.equal(bulkWake.status, 200);
+    assert.equal(bulkWake.data.processedCount, 2);
+
+    // Bulk triage upgrades category to billing + high priority + 2h SLA
+    const bulkTriage = await api('/api/inquiries/bulk', 'POST', auth(managerToken), {
+      ids,
+      action: 'triage',
+      category: 'billing',
+      priority: 'high',
+    });
+    assert.equal(bulkTriage.status, 200);
+    assert.equal(bulkTriage.data.processedCount, 2);
+
+    const listRes = await api('/api/inquiries', 'GET', auth(managerToken));
+    for (const id of ids) {
+      const updated = listRes.data.find((x) => x.id === id);
+      assert.equal(updated.classification.category, 'billing');
+      assert.equal(updated.classification.priority, 'high');
+      assert.equal(updated.slaTargetHours, 2);
+      assert.equal(updated.snooze, undefined);
+    }
+  });
 });

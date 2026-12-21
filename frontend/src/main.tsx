@@ -2005,8 +2005,8 @@ function App() {
   }
 
   async function handleBulkAction(
-    action: 'approve' | 'send' | 'assign' | 'archive' | 'restore' | 'macro' | 'tag',
-    param?: string,
+    action: 'approve' | 'send' | 'assign' | 'archive' | 'restore' | 'macro' | 'tag' | 'snooze' | 'unsnooze' | 'triage',
+    param?: string | { snoozeMinutes?: number; category?: string; priority?: 'high' | 'normal' },
   ) {
     const bulkPermMap: Record<typeof action, PermissionKey> = {
       approve: 'approveDrafts',
@@ -2016,6 +2016,9 @@ function App() {
       restore: 'archiveTickets',
       macro: 'editDrafts',
       tag: 'editDrafts',
+      snooze: 'editDrafts',
+      unsnooze: 'editDrafts',
+      triage: 'editDrafts',
     };
     if (!hasPerm(bulkPermMap[action])) {
       setFeedback({ text: `Your account does not have permission for bulk ${action}.`, type: 'error' });
@@ -2026,9 +2029,13 @@ function App() {
     setBulkLoading(true);
     try {
       const payload: Record<string, unknown> = { ids: selectedIds, action };
-      if (action === 'macro') payload.macroId = param;
-      else if (action === 'tag') payload.tag = param;
-      else if (param !== undefined) payload.assignee = param;
+      if (action === 'macro' && typeof param === 'string') payload.macroId = param;
+      else if (action === 'tag' && typeof param === 'string') payload.tag = param;
+      else if (action === 'snooze' && typeof param === 'object') payload.snoozeMinutes = param.snoozeMinutes || 60;
+      else if (action === 'triage' && typeof param === 'object') {
+        if (param.category) payload.category = param.category;
+        if (param.priority) payload.priority = param.priority;
+      } else if (typeof param === 'string') payload.assignee = param;
 
       const res = await fetch(`${API}/api/inquiries/bulk`, {
         method: 'POST',
@@ -2041,11 +2048,14 @@ function App() {
       const verbMap: Record<string, string> = {
         approve: 'approved',
         send: 'dispatched',
-        assign: param ? `assigned to ${param}` : 'unassigned',
+        assign: typeof param === 'string' && param ? `assigned to ${param}` : 'unassigned',
         archive: 'archived',
         restore: 'restored',
         macro: 'updated via macro',
-        tag: `tagged #${param}`,
+        tag: `tagged #${typeof param === 'string' ? param : ''}`,
+        snooze: 'snoozed',
+        unsnooze: 'woken from snooze',
+        triage: 're-triaged',
       };
       const verb = verbMap[action] || action;
       setFeedback({
@@ -6946,6 +6956,58 @@ function App() {
                                   Add Tag
                                 </button>
                               </div>
+                            )}
+                            {hasPerm('editDrafts') && activeTab !== 'archived' && (
+                              <>
+                                <select
+                                  className="bulk-assign-select"
+                                  aria-label="Bulk snooze selected tickets"
+                                  value=""
+                                  disabled={bulkLoading}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === 'wake') void handleBulkAction('unsnooze');
+                                    else if (val) void handleBulkAction('snooze', { snoozeMinutes: Number(val) });
+                                  }}
+                                >
+                                  <option value="">Snooze Selected...</option>
+                                  <option value="60">Snooze 1h</option>
+                                  <option value="240">Snooze 4h</option>
+                                  <option value="1440">Snooze 24h</option>
+                                  <option value="wake">Wake Up Selected</option>
+                                </select>
+                                <select
+                                  className="bulk-assign-select"
+                                  aria-label="Bulk set priority"
+                                  value=""
+                                  disabled={bulkLoading}
+                                  onChange={(e) => {
+                                    const val = e.target.value as '' | 'high' | 'normal';
+                                    if (val) void handleBulkAction('triage', { priority: val });
+                                  }}
+                                >
+                                  <option value="">Set Priority...</option>
+                                  <option value="high">High Priority</option>
+                                  <option value="normal">Normal Priority</option>
+                                </select>
+                                <select
+                                  className="bulk-assign-select"
+                                  aria-label="Bulk set category"
+                                  value=""
+                                  disabled={bulkLoading}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val) void handleBulkAction('triage', { category: val });
+                                  }}
+                                >
+                                  <option value="">Set Category...</option>
+                                  {ALL_CATEGORIES.map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {cat}
+                                    </option>
+                                  ))}
+                                </select>
+                              </>
                             )}
                           </>
                         ) : (
