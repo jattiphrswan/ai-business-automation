@@ -171,6 +171,14 @@ const playbookSchema = z.object({
   }),
 });
 
+const simulatePlaybooksSchema = z.object({
+  name: z.string().trim().max(120).optional().default('Preview Customer'),
+  email: z.string().trim().email('Valid email address is required'),
+  subject: z.string().trim().min(2, 'Subject is required').max(200),
+  message: z.string().trim().min(4, 'Message is required').max(5000),
+  channel: z.enum(['web_form', 'email', 'whatsapp', 'stripe_webhook']).default('web_form'),
+});
+
 const macroSchema = z.object({
   name: z.string().trim().min(2, 'Macro name is required').max(80),
   description: z.string().trim().max(200).optional().default(''),
@@ -1571,6 +1579,58 @@ app.delete('/api/playbooks/:id', wrap(async (req, res) => {
   res.json(store.playbooks);
 }));
 
+app.post('/api/playbooks/simulate', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageRules', res, 'Simulating playbooks requires rules permission.')) {
+    return;
+  }
+
+  const parsed = simulatePlaybooksSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid simulation payload', issues: parsed.error.flatten() });
+  }
+
+  const { store } = auth;
+  const data = parsed.data;
+  const existingContact = (store.contacts || []).find((c) => c.email.toLowerCase() === data.email.toLowerCase());
+  const aiResult = await analyzeAndDraft(data.name, data.subject, data.message, store.knowledge || []);
+  const pbResult = evaluatePlaybooks({
+    inquiryData: data,
+    category: aiResult.category,
+    playbooks: store.playbooks || [],
+  });
+
+  const decision = computeIntakeRoutingDecision({
+    store,
+    existingTier: existingContact?.tier || 'standard',
+    aiResult,
+    pbResult,
+  });
+
+  res.json({
+    dryRun: true,
+    classification: {
+      category: aiResult.category,
+      priority: decision.effectivePriority,
+      requiresApproval: decision.requiresApproval,
+      confidence: aiResult.confidence,
+      method: aiResult.method,
+      sentiment: aiResult.sentiment,
+      matchedArticles: aiResult.matchedArticles || [],
+      matchedPlaybooks: pbResult.matchedPlaybooks,
+    },
+    status: decision.status,
+    assignee: decision.autoAssignee,
+    slaTargetHours: decision.slaTargetHours,
+    effectiveContactTier: decision.effectiveTier,
+    upgradeContactTier: pbResult.upgradeContactTier || '',
+    approvalReasons: decision.approvalReasons,
+    autoNotes: pbResult.autoNotes,
+    previewDraft: aiResult.draft,
+  });
+}));
+
 // One-Click Support Action Macros
 app.get('/api/macros', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2046,6 +2106,50 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
   res.json({ ...snapshot, wokenCount, alertDispatched, ...(alertError ? { alertError } : {}) });
 }));
 
+// Shared Routing & Approval Evaluator (Live Intake + Playbook Dry-Run Simulator)
+function computeIntakeRoutingDecision({ store, existingTier = 'standard', aiResult, pbResult }) {
+  const rules = store.rules || DEFAULT_RULES;
+  const tierRank = { standard: 1, enterprise: 2, vip: 3 };
+  let effectiveTier = existingTier || 'standard';
+  if (pbResult.upgradeContactTier && (tierRank[pbResult.upgradeContactTier] || 0) > (tierRank[effectiveTier] || 1)) {
+    effectiveTier = pbResult.upgradeContactTier;
+  }
+
+  const isVip = effectiveTier === 'vip';
+  const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
+  const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
+  const effectivePriority = pbResult.setPriority || (isVip ? 'high' : aiResult.priority);
+
+  const approvalReasons = [];
+  if (aiResult.requiresApproval) approvalReasons.push('AI risk/sensitivity check');
+  if (flaggedByCategory) approvalReasons.push(`Always-flag category (${aiResult.category})`);
+  if (belowConfidence) approvalReasons.push(`Confidence below ${Math.round(rules.confidenceThreshold * 100)}%`);
+  if (isVip) approvalReasons.push('VIP contact SLA');
+  if (pbResult.forceApproval) approvalReasons.push('Playbook force-approval');
+
+  const requiresApproval = approvalReasons.length > 0;
+  let status = 'draft_ready';
+  if (requiresApproval) {
+    status = 'pending_approval';
+  } else if (rules.autoApproveLowRisk) {
+    status = 'approved';
+  }
+
+  const slaTargetHours = effectivePriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  const autoAssignee = pbResult.assignTo || (rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '');
+
+  return {
+    effectiveTier,
+    isVip,
+    effectivePriority,
+    requiresApproval,
+    approvalReasons,
+    status,
+    slaTargetHours,
+    autoAssignee,
+  };
+}
+
 // Shared Inquiry Intake Pipeline (UI + Webhooks)
 async function ingestInquiry(store, data, source = 'ui') {
   const now = new Date().toISOString();
@@ -2074,32 +2178,25 @@ async function ingestInquiry(store, data, source = 'ui') {
     playbooks: store.playbooks || [],
   });
 
-  if (pbResult.upgradeContactTier) {
-    const tierRank = { standard: 1, enterprise: 2, vip: 3 };
-    if ((tierRank[pbResult.upgradeContactTier] || 0) > (tierRank[contact.tier || 'standard'] || 1)) {
-      contact.tier = pbResult.upgradeContactTier;
-      contact.updatedAt = now;
-    }
+  const decision = computeIntakeRoutingDecision({
+    store,
+    existingTier: contact.tier || 'standard',
+    aiResult,
+    pbResult,
+  });
+
+  if (decision.effectiveTier !== contact.tier) {
+    contact.tier = decision.effectiveTier;
+    contact.updatedAt = now;
   }
 
-  const isVip = contact.tier === 'vip';
-  const flaggedByCategory = rules.alwaysFlagCategories.includes(aiResult.category);
-  const belowConfidence = (aiResult.confidence || 0) < rules.confidenceThreshold;
-  const effectivePriority = pbResult.setPriority || (isVip ? 'high' : aiResult.priority);
-  const requiresApproval = Boolean(
-    aiResult.requiresApproval || flaggedByCategory || belowConfidence || isVip || pbResult.forceApproval
-  );
-
-  let status = 'draft_ready';
-  if (requiresApproval) {
-    status = 'pending_approval';
-  } else if (rules.autoApproveLowRisk) {
-    status = 'approved';
-  }
-
-  const slaTargetHours = effectivePriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  const effectivePriority = decision.effectivePriority;
+  const isVip = decision.isVip;
+  const requiresApproval = decision.requiresApproval;
+  const status = decision.status;
+  const slaTargetHours = decision.slaTargetHours;
   const slaDeadline = new Date(Date.now() + slaTargetHours * 3600 * 1000).toISOString();
-  const autoAssignee = pbResult.assignTo || (rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '');
+  const autoAssignee = decision.autoAssignee;
   const autoNotes = pbResult.autoNotes.map((n) => ({
     id: crypto.randomUUID(),
     author: `Playbook: ${n.playbookName}`,

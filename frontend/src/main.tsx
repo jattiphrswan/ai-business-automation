@@ -511,6 +511,31 @@ function App() {
     upgradeContactTier: '',
     addNote: '',
   });
+  const [simForm, setSimForm] = useState<{
+    name: string;
+    email: string;
+    subject: string;
+    message: string;
+    channel: ChannelType;
+  }>({
+    name: 'Alex Rivera',
+    email: 'alex@enterprise-client.io',
+    subject: 'Urgent chargeback dispute on recent invoice',
+    message: 'Hi team, we spotted a duplicate chargeback notice and need urgent verification before settlement.',
+    channel: 'email',
+  });
+  const [simResult, setSimResult] = useState<{
+    classification: Classification;
+    status: string;
+    assignee: string;
+    slaTargetHours: number;
+    effectiveContactTier: string;
+    upgradeContactTier: string;
+    approvalReasons: string[];
+    autoNotes: { playbookName: string; text: string }[];
+    previewDraft: string;
+  } | null>(null);
+  const [runningSim, setRunningSim] = useState(false);
   const [slaSnapshot, setSlaSnapshot] = useState<SlaSnapshot>({
     breachedCount: 0,
     atRiskCount: 0,
@@ -2490,6 +2515,26 @@ function App() {
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleRunPlaybookSimulation(e?: React.FormEvent) {
+    e?.preventDefault();
+    if (!hasPerm('manageRules')) return;
+    setRunningSim(true);
+    try {
+      const res = await fetch(`${API}/api/playbooks/simulate`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(simForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not run playbook simulation.');
+      setSimResult(data);
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setRunningSim(false);
     }
   }
 
@@ -4999,6 +5044,163 @@ function App() {
                   ))}
                 </div>
               </div>
+
+              {hasPerm('manageRules') && (
+                <div className="rule-card full-span">
+                  <div className="rule-card-head">
+                    <div className="draft-title">
+                      <Terminal size={15} />
+                      <h3>Playbook &amp; AI Triage Dry-Run Simulator</h3>
+                    </div>
+                    <span className="rule-value-pill">Zero Side Effects</span>
+                  </div>
+                  <p className="rule-desc">
+                    Safely test how AI classification, Knowledge Base grounding, VIP CRM tiers, and active Playbooks route a sample message before live traffic hits it.
+                  </p>
+
+                  <div className="sim-presets-row">
+                    <span className="mention-chips-label">Sample scenarios:</span>
+                    <button
+                      type="button"
+                      className="mention-insert-btn"
+                      onClick={() =>
+                        setSimForm({
+                          name: 'Jordan Lee',
+                          email: 'jordan@acme.io',
+                          subject: 'Urgent chargeback dispute on invoice #8821',
+                          message: 'We received a bank chargeback notice and need a billing lead to verify settlement.',
+                          channel: 'email',
+                        })
+                      }
+                    >
+                      Chargeback Dispute
+                    </button>
+                    <button
+                      type="button"
+                      className="mention-insert-btn"
+                      onClick={() =>
+                        setSimForm({
+                          name: 'Elena Rostova',
+                          email: 'elena@enterprise-global.com',
+                          subject: 'Multi-region enterprise pricing quote',
+                          message: 'Looking for SLA guarantees and pricing for 250 workspace seats.',
+                          channel: 'web_form',
+                        })
+                      }
+                    >
+                      Enterprise VIP Quote
+                    </button>
+                    <button
+                      type="button"
+                      className="mention-insert-btn"
+                      onClick={() =>
+                        setSimForm({
+                          name: 'Sam Taylor',
+                          email: 'sam@smallshop.co',
+                          subject: 'How do I update my timezone preference?',
+                          message: 'Just looking for where timezone settings live in my profile.',
+                          channel: 'web_form',
+                        })
+                      }
+                    >
+                      Routine How-To
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleRunPlaybookSimulation} className="template-create-form">
+                    <div className="create-user-grid">
+                      <div className="form-group">
+                        <label htmlFor="sim-email">Sender Email</label>
+                        <input
+                          id="sim-email"
+                          type="email"
+                          required
+                          value={simForm.email}
+                          onChange={(e) => setSimForm({ ...simForm, email: e.target.value })}
+                        />
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="sim-channel">Channel</label>
+                        <select
+                          id="sim-channel"
+                          value={simForm.channel}
+                          onChange={(e) => setSimForm({ ...simForm, channel: e.target.value as ChannelType })}
+                        >
+                          <option value="web_form">Web Form</option>
+                          <option value="email">Email</option>
+                          <option value="whatsapp">WhatsApp</option>
+                          <option value="stripe_webhook">Stripe Webhook</option>
+                        </select>
+                      </div>
+                      <div className="form-group">
+                        <label htmlFor="sim-subject">Subject</label>
+                        <input
+                          id="sim-subject"
+                          type="text"
+                          required
+                          value={simForm.subject}
+                          onChange={(e) => setSimForm({ ...simForm, subject: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <div className="form-group">
+                      <label htmlFor="sim-message">Test Customer Message</label>
+                      <textarea
+                        id="sim-message"
+                        rows={2}
+                        required
+                        value={simForm.message}
+                        onChange={(e) => setSimForm({ ...simForm, message: e.target.value })}
+                      />
+                    </div>
+                    <button type="submit" className="btn-primary rules-save-btn" disabled={runningSim}>
+                      <Play size={14} />
+                      <span>{runningSim ? 'Simulating...' : 'Run Dry-Run Simulation'}</span>
+                    </button>
+                  </form>
+
+                  {simResult && (
+                    <div className="sim-result-box">
+                      <div className="tag-row">
+                        <span className={`status-badge ${simResult.status}`}>
+                          Result: {simResult.status.replace('_', ' ')}
+                        </span>
+                        <span className="tag category">{simResult.classification.category}</span>
+                        <span className={`tag priority ${simResult.classification.priority}`}>
+                          {simResult.classification.priority} priority
+                        </span>
+                        <span className="owner-pill assigned">
+                          Owner: {simResult.assignee || 'Unassigned'}
+                        </span>
+                        <span className="tag engine">SLA: {simResult.slaTargetHours}h</span>
+                        {simResult.effectiveContactTier !== 'standard' && (
+                          <span className={`tier-pill ${simResult.effectiveContactTier}`}>
+                            {simResult.effectiveContactTier.toUpperCase()}
+                          </span>
+                        )}
+                      </div>
+                      {simResult.approvalReasons.length > 0 && (
+                        <p className="sim-meta-line">
+                          <strong>Approval Triggers:</strong> {simResult.approvalReasons.join(' · ')}
+                        </p>
+                      )}
+                      {(simResult.classification.matchedPlaybooks || []).length > 0 && (
+                        <p className="sim-meta-line">
+                          <strong>Playbooks Fired:</strong>{' '}
+                          {(simResult.classification.matchedPlaybooks || []).map((p) => p.name).join(', ')}
+                        </p>
+                      )}
+                      {(simResult.classification.matchedArticles || []).length > 0 && (
+                        <p className="sim-meta-line">
+                          <strong>KB Policies Grounded:</strong>{' '}
+                          {(simResult.classification.matchedArticles || []).map((a) => a.title).join(', ')}
+                        </p>
+                      )}
+                      <pre className="sim-draft-preview">{simResult.previewDraft}</pre>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="rule-card full-span">
                 <div className="rule-card-head">

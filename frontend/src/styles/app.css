@@ -3599,6 +3599,41 @@ button, input, textarea, select {
   margin: 4px 0;
 }
 
+.sim-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.sim-result-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sim-meta-line {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-secondary, #475569);
+}
+
+.sim-draft-preview {
+  margin: 4px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+  white-space: pre-wrap;
+  font-size: 0.8rem;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

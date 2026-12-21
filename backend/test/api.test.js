@@ -1817,4 +1817,40 @@ describe('FlowPilot Backend Integration Suite', () => {
     const marcusTimeline = await api(`/api/inquiries/${t.data.id}/activity`, 'GET', auth(marcusToken));
     assert.equal(marcusTimeline.status, 403);
   });
+
+  it('simulates playbooks, KB grounding, and routing dry-run with zero store side effects and RBAC enforcement', async () => {
+    const beforeRes = await api('/api/inquiries', 'GET', auth(managerToken));
+    const beforeCount = beforeRes.data.length;
+
+    // Employee without manageRules cannot invoke playbook dry-run simulator
+    const empDeny = await api('/api/playbooks/simulate', 'POST', auth(sarahToken), {
+      name: 'Preview Denied',
+      email: 'preview@acme.io',
+      subject: 'Chargeback alert',
+      message: 'We spotted a chargeback issue on this invoice.',
+      channel: 'email',
+    });
+    assert.equal(empDeny.status, 403);
+
+    const sim = await api('/api/playbooks/simulate', 'POST', auth(managerToken), {
+      name: 'Elena Preview',
+      email: 'elena@enterprise-test.io',
+      subject: 'Urgent chargeback verification for enterprise workspace',
+      message: 'We need urgent chargeback and enterprise SLA assistance today.',
+      channel: 'email',
+    });
+    assert.equal(sim.status, 200);
+    assert.equal(sim.data.dryRun, true);
+    assert.equal(sim.data.classification.priority, 'high');
+    assert.equal(sim.data.status, 'pending_approval');
+    assert.equal(sim.data.effectiveContactTier, 'vip');
+    assert.equal(sim.data.slaTargetHours, 2);
+    assert.equal(sim.data.classification.matchedPlaybooks.length >= 1, true);
+    assert.ok(sim.data.approvalReasons.length >= 1);
+    assert.ok(sim.data.previewDraft.length > 10);
+
+    // Dry-run must NOT create an inquiry record
+    const afterRes = await api('/api/inquiries', 'GET', auth(managerToken));
+    assert.equal(afterRes.data.length, beforeCount);
+  });
 });
