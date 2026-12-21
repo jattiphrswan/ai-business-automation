@@ -1445,6 +1445,38 @@ app.post('/api/knowledge', wrap(async (req, res) => {
   res.status(201).json(store.knowledge);
 }));
 
+app.patch('/api/knowledge/:id', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'editDrafts', res, 'Editing knowledge base policies requires draft permission.')) {
+    return;
+  }
+
+  const parsed = knowledgeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid knowledge article', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const article = (store.knowledge || []).find((k) => k.id === req.params.id);
+  if (!article) return res.status(404).json({ error: 'Knowledge article not found' });
+
+  article.title = parsed.data.title;
+  article.category = parsed.data.category;
+  article.keywords = parsed.data.keywords;
+  article.content = parsed.data.content;
+
+  logAudit(store, 'knowledge_updated', article.id, {
+    title: article.title,
+    category: article.category,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('settings_updated', { actor: user.name });
+  res.json(store.knowledge);
+}));
+
 app.delete('/api/knowledge/:id', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
@@ -2558,6 +2590,25 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
   res.json(inquiry);
+}));
+
+// Scoped Per-Ticket Audit Activity Timeline
+app.get('/api/inquiries/:id/activity', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  const events = (store.audit || [])
+    .filter((a) => a.entityId === inquiry.id)
+    .slice(0, 80);
+
+  res.json({ inquiryId: inquiry.id, events });
 }));
 
 // Human-in-the-Loop Ticket Category & Priority Override

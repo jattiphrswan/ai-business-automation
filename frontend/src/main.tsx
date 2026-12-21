@@ -73,6 +73,7 @@ import {
   buildOperationsDigestMarkdown,
   isTicketSnoozed,
   formatSnoozeCountdown,
+  formatAuditEventSummary,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView } from './utils/flowpilot.ts';
 
@@ -448,7 +449,15 @@ function App() {
   const [knowledgeArticles, setKnowledgeArticles] = useState<KnowledgeArticle[]>([]);
   const [newKnowledge, setNewKnowledge] = useState({ title: '', category: 'general', keywordsText: '', content: '' });
   const [savingKnowledge, setSavingKnowledge] = useState(false);
+  const [editingKnowledgeId, setEditingKnowledgeId] = useState<string | null>(null);
+  const [knowledgeDraft, setKnowledgeDraft] = useState({ title: '', category: 'general', keywordsText: '', content: '' });
+  const [updatingKnowledge, setUpdatingKnowledge] = useState(false);
   const [kbSearch, setKbSearch] = useState('');
+  const [activityByTicket, setActivityByTicket] = useState<
+    Record<string, { id: string; type: string; detail?: Record<string, any>; at: string }[]>
+  >({});
+  const [activityOpenByTicket, setActivityOpenByTicket] = useState<Record<string, boolean>>({});
+  const [loadingActivityId, setLoadingActivityId] = useState<string | null>(null);
   const [playbooks, setPlaybooks] = useState<AutomationPlaybook[]>([]);
   const [savingPlaybook, setSavingPlaybook] = useState(false);
   const [macros, setMacros] = useState<
@@ -2336,6 +2345,66 @@ function App() {
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  function handleStartEditKnowledge(article: KnowledgeArticle) {
+    setEditingKnowledgeId(article.id);
+    setKnowledgeDraft({
+      title: article.title,
+      category: article.category || 'general',
+      keywordsText: (article.keywords || []).join(', '),
+      content: article.content,
+    });
+  }
+
+  async function handleSaveKnowledgeEdit(id: string) {
+    if (!hasPerm('editDrafts')) return;
+    const keywords = knowledgeDraft.keywordsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setUpdatingKnowledge(true);
+    try {
+      const res = await fetch(`${API}/api/knowledge/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({
+          title: knowledgeDraft.title,
+          category: knowledgeDraft.category,
+          keywords,
+          content: knowledgeDraft.content,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update knowledge policy.');
+      setKnowledgeArticles(data);
+      setEditingKnowledgeId(null);
+      setFeedback({ text: 'Knowledge Base policy updated cleanly.', type: 'success' });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setUpdatingKnowledge(false);
+    }
+  }
+
+  async function handleToggleTicketActivity(id: string, forceRefresh = false) {
+    const currentlyOpen = Boolean(activityOpenByTicket[id]);
+    if (!forceRefresh && currentlyOpen) {
+      setActivityOpenByTicket((prev) => ({ ...prev, [id]: false }));
+      return;
+    }
+    setActivityOpenByTicket((prev) => ({ ...prev, [id]: true }));
+    setLoadingActivityId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/activity`, { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not load ticket activity history.');
+      setActivityByTicket((prev) => ({ ...prev, [id]: data.events || [] }));
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setLoadingActivityId(null);
     }
   }
 
@@ -5233,32 +5302,109 @@ function App() {
                 })
                 .map((article) => (
                   <div className="template-row" key={article.id}>
-                    <div className="template-row-main">
-                      <div className="template-row-head">
-                        <strong>{article.title}</strong>
-                        <span className="tag category">{article.category}</span>
-                      </div>
-                      <p>{article.content}</p>
-                      {article.keywords?.length > 0 && (
-                        <div className="kb-keywords">
-                          {article.keywords.map((kw) => (
-                            <span key={kw} className="tag engine">
-                              #{kw}
-                            </span>
-                          ))}
+                    {editingKnowledgeId === article.id ? (
+                      <div className="template-row-main kb-edit-inline">
+                        <div className="create-user-grid">
+                          <div className="form-group">
+                            <label>Policy Title</label>
+                            <input
+                              type="text"
+                              value={knowledgeDraft.title}
+                              onChange={(e) => setKnowledgeDraft({ ...knowledgeDraft, title: e.target.value })}
+                            />
+                          </div>
+                          <div className="form-group">
+                            <label>Category</label>
+                            <select
+                              value={knowledgeDraft.category}
+                              onChange={(e) => setKnowledgeDraft({ ...knowledgeDraft, category: e.target.value })}
+                            >
+                              {['general', 'billing', 'sales', 'support', 'account'].map((c) => (
+                                <option key={c} value={c}>
+                                  {c}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
                         </div>
-                      )}
-                    </div>
-                    {hasPerm('manageRules') && (
-                      <button
-                        type="button"
-                        className="btn-edit-draft"
-                        onClick={() => void handleDeleteKnowledge(article.id)}
-                        title="Delete policy article"
-                      >
-                        <Trash2 size={13} />
-                        <span>Delete</span>
-                      </button>
+                        <div className="form-group">
+                          <label>Match Keywords (comma-separated)</label>
+                          <input
+                            type="text"
+                            value={knowledgeDraft.keywordsText}
+                            onChange={(e) => setKnowledgeDraft({ ...knowledgeDraft, keywordsText: e.target.value })}
+                          />
+                        </div>
+                        <div className="form-group">
+                          <label>Policy Content</label>
+                          <textarea
+                            rows={2}
+                            value={knowledgeDraft.content}
+                            onChange={(e) => setKnowledgeDraft({ ...knowledgeDraft, content: e.target.value })}
+                          />
+                        </div>
+                        <div className="kb-edit-actions">
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={updatingKnowledge}
+                            onClick={() => void handleSaveKnowledgeEdit(article.id)}
+                          >
+                            <Save size={13} />
+                            <span>{updatingKnowledge ? 'Saving...' : 'Save Policy'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setEditingKnowledgeId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="template-row-main">
+                          <div className="template-row-head">
+                            <strong>{article.title}</strong>
+                            <span className="tag category">{article.category}</span>
+                          </div>
+                          <p>{article.content}</p>
+                          {article.keywords?.length > 0 && (
+                            <div className="kb-keywords">
+                              {article.keywords.map((kw) => (
+                                <span key={kw} className="tag engine">
+                                  #{kw}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div className="kb-row-actions">
+                          {hasPerm('editDrafts') && (
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              onClick={() => handleStartEditKnowledge(article)}
+                              title="Edit policy article"
+                            >
+                              <Edit3 size={13} />
+                              <span>Edit</span>
+                            </button>
+                          )}
+                          {hasPerm('manageRules') && (
+                            <button
+                              type="button"
+                              className="btn-edit-draft"
+                              onClick={() => void handleDeleteKnowledge(article.id)}
+                              title="Delete policy article"
+                            >
+                              <Trash2 size={13} />
+                              <span>Delete</span>
+                            </button>
+                          )}
+                        </div>
+                      </>
                     )}
                   </div>
                 ))}
@@ -6902,6 +7048,54 @@ function App() {
                                     )}
                                   </div>
                                 )}
+
+                                <div className="ticket-activity-box">
+                                  <div className="ticket-activity-head">
+                                    <button
+                                      type="button"
+                                      className="btn-secondary"
+                                      onClick={() => void handleToggleTicketActivity(item.id)}
+                                    >
+                                      <Activity size={13} />
+                                      <span>
+                                        {activityOpenByTicket[item.id] ? 'Hide Activity Timeline' : 'View Activity Timeline'}
+                                      </span>
+                                    </button>
+                                    {activityOpenByTicket[item.id] && (
+                                      <button
+                                        type="button"
+                                        className="btn-secondary"
+                                        disabled={loadingActivityId === item.id}
+                                        onClick={() => void handleToggleTicketActivity(item.id, true)}
+                                      >
+                                        <RefreshCw size={12} />
+                                        <span>{loadingActivityId === item.id ? 'Syncing...' : 'Refresh'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                  {activityOpenByTicket[item.id] && (
+                                    <div className="ticket-activity-list">
+                                      {(activityByTicket[item.id] || []).length === 0 ? (
+                                        <p className="activity-empty">
+                                          {loadingActivityId === item.id ? 'Loading ticket history...' : 'No audit events logged yet.'}
+                                        </p>
+                                      ) : (
+                                        (activityByTicket[item.id] || []).map((evt) => (
+                                          <div className="ticket-activity-item" key={evt.id}>
+                                            <span className="activity-dot" />
+                                            <div className="activity-body">
+                                              <strong>{formatAuditEventSummary(evt)}</strong>
+                                              <span className="activity-meta">
+                                                {evt.detail?.actor ? `${evt.detail.actor} · ` : ''}
+                                                {new Date(evt.at).toLocaleString()}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        ))
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
                             </div>
                           )}

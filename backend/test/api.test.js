@@ -1763,4 +1763,58 @@ describe('FlowPilot Backend Integration Suite', () => {
       true,
     );
   });
+
+  it('updates knowledge base policies in-place and serves RBAC-scoped per-ticket activity timeline', async () => {
+    const createdKb = await api('/api/knowledge', 'POST', auth(managerToken), {
+      title: 'Warranty Replacement Terms',
+      category: 'support',
+      keywords: ['warranty', 'replacement'],
+      content: 'Hardware defects within 30 days qualify for express replacement shipping.',
+    });
+    assert.equal(createdKb.status, 201);
+    const kbItem = createdKb.data.find((k) => k.title === 'Warranty Replacement Terms');
+    assert.ok(kbItem);
+
+    // Auditor lacks editDrafts for editing Knowledge Base
+    const auditorKbDeny = await api(`/api/knowledge/${kbItem.id}`, 'PATCH', auth(auditorToken), {
+      title: 'Blocked Edit',
+      category: 'support',
+      keywords: ['warranty'],
+      content: 'Unauthorized policy update attempt.',
+    });
+    assert.equal(auditorKbDeny.status, 403);
+
+    const updatedKb = await api(`/api/knowledge/${kbItem.id}`, 'PATCH', auth(sarahToken), {
+      title: 'Extended Warranty Terms',
+      category: 'billing',
+      keywords: ['warranty', 'rma'],
+      content: 'Hardware defects within 60 days qualify for express RMA replacement.',
+    });
+    assert.equal(updatedKb.status, 200);
+    const edited = updatedKb.data.find((k) => k.id === kbItem.id);
+    assert.equal(edited.title, 'Extended Warranty Terms');
+    assert.equal(edited.category, 'billing');
+
+    // Create a billing ticket assigned to Sarah and check scoped /activity
+    const t = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Timeline Customer',
+      email: 'timeline.customer@example.com',
+      subject: 'Invoice adjustment & warranty question',
+      message: 'Checking my extended warranty and invoice charge.',
+      channel: 'email',
+    });
+    assert.equal(t.status, 201);
+    assert.equal(t.data.assignee, 'Sarah Chen (Billing)');
+
+    await api(`/api/inquiries/${t.data.id}/tags`, 'PATCH', auth(sarahToken), { tags: ['rma-check'] });
+
+    const sarahTimeline = await api(`/api/inquiries/${t.data.id}/activity`, 'GET', auth(sarahToken));
+    assert.equal(sarahTimeline.status, 200);
+    assert.equal(sarahTimeline.data.events.some((e) => e.type === 'inquiry_created'), true);
+    assert.equal(sarahTimeline.data.events.some((e) => e.type === 'ticket_tags_updated'), true);
+
+    // Marcus must not view Sarah's scoped ticket activity
+    const marcusTimeline = await api(`/api/inquiries/${t.data.id}/activity`, 'GET', auth(marcusToken));
+    assert.equal(marcusTimeline.status, 403);
+  });
 });

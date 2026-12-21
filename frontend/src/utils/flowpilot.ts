@@ -658,3 +658,51 @@ export function extractMentionedUsers<T extends { id?: string; name: string; ema
   }
   return matched;
 }
+
+export function formatAuditEventSummary(entry: { type: string; detail?: Record<string, any> }): string {
+  const d = entry.detail || {};
+  switch (entry.type) {
+    case 'inquiry_created':
+      return `Created via ${d.source || 'UI'} (${d.priority || 'normal'} priority)`;
+    case 'inquiry_approved':
+      return 'Approved draft for customer dispatch';
+    case 'inquiry_rejected':
+      return d.reason ? `Rejected draft: ${d.reason}` : 'Rejected draft';
+    case 'email_dispatched':
+      return `Dispatched customer reply (${d.provider || 'mailer'})`;
+    case 'draft_edited':
+      return 'Edited reply draft';
+    case 'ticket_assigned':
+      return d.assignee ? `Assigned to ${d.assignee}` : 'Unassigned ticket';
+    case 'internal_note_added':
+      return Array.isArray(d.mentions) && d.mentions.length > 0
+        ? `Added internal note (@mentioned ${d.mentions.join(', ')})`
+        : 'Added internal note';
+    case 'ticket_tags_updated':
+      return Array.isArray(d.tags) && d.tags.length > 0 ? `Updated tags: #${d.tags.join(', #')}` : 'Cleared ticket tags';
+    case 'ticket_triaged':
+      return d.to ? `Re-triaged to ${d.to.category} · ${d.to.priority} priority` : 'Updated triage classification';
+    case 'ticket_snoozed':
+      return d.reason ? `Snoozed (${d.reason})` : 'Snoozed follow-up reminder';
+    case 'ticket_unsnoozed':
+      return 'Woken early from snooze';
+    case 'ticket_snooze_woken':
+      return 'Snoozed timer expired — returned to active queue';
+    case 'ticket_archived':
+      return 'Archived ticket';
+    case 'ticket_restored':
+      return 'Restored ticket from Archive';
+    case 'ticket_merged':
+      return d.sourceSubject ? `Merged duplicate ticket "${d.sourceSubject}"` : 'Merged duplicate ticket';
+    case 'macro_executed':
+      return d.macroName ? `Ran macro "${d.macroName}"` : 'Executed support macro';
+    case 'draft_redacted':
+      return `Redacted ${d.redactedCount ?? 1} sensitive item(s) in draft`;
+    case 'customer_reply_received':
+      return `Customer reply received (turn ${d.turnCount ?? 2})`;
+    case 'ticket_rated':
+      return `Customer submitted ${d.rating}/5 ★ CSAT rating`;
+    default:
+      return entry.type.replace(/_/g, ' ');
+  }
+}

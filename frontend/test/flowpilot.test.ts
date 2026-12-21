@@ -18,6 +18,7 @@ import {
   formatSnoozeCountdown,
   getMentionHandle,
   extractMentionedUsers,
+  formatAuditEventSummary,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -372,5 +373,21 @@ describe('FlowPilot Frontend Utilities Suite', () => {
       'Marcus Vance (Tech Ops)',
     );
     assert.deepEqual(matched.map((u) => u.id), ['u1']);
+  });
+
+  it('formats audit event summaries clearly across lifecycle event types', () => {
+    assert.equal(
+      formatAuditEventSummary({ type: 'ticket_triaged', detail: { to: { category: 'billing', priority: 'high' } } }),
+      'Re-triaged to billing · high priority',
+    );
+    assert.equal(
+      formatAuditEventSummary({ type: 'internal_note_added', detail: { mentions: ['Sarah Chen (Billing)'] } }),
+      'Added internal note (@mentioned Sarah Chen (Billing))',
+    );
+    assert.equal(
+      formatAuditEventSummary({ type: 'macro_executed', detail: { macroName: 'Escalate Billing Review' } }),
+      'Ran macro "Escalate Billing Review"',
+    );
+    assert.equal(formatAuditEventSummary({ type: 'custom_sync_event' }), 'custom sync event');
   });
 });

@@ -3529,6 +3529,76 @@ button, input, textarea, select {
   background: rgba(99, 102, 241, 0.08);
 }
 
+.kb-row-actions,
+.kb-edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-edit-inline {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ticket-activity-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.ticket-activity-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ticket-activity-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 210px;
+  overflow-y: auto;
+  padding-left: 4px;
+}
+
+.ticket-activity-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.activity-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 999px;
+  background: #6366f1;
+  flex-shrink: 0;
+}
+
+.activity-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.activity-meta {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.activity-empty {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  margin: 4px 0;
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {
