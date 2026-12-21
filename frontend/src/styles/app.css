@@ -3634,6 +3634,56 @@ button, input, textarea, select {
   font-size: 0.8rem;
 }
 
+.portal-deflection-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  background: rgba(99, 102, 241, 0.05);
+}
+
+.portal-deflection-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: #4f46e5;
+  margin-bottom: 8px;
+}
+
+.portal-deflection-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.portal-deflection-item p {
+  margin: 2px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary, #475569);
+}
+
+.portal-kb-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.portal-kb-card {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.portal-kb-card p {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--text-secondary, #475569);
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {

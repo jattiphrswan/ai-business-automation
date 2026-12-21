@@ -19,6 +19,7 @@ import {
   getMentionHandle,
   extractMentionedUsers,
   formatAuditEventSummary,
+  filterPublicHelpArticles,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -389,5 +390,15 @@ describe('FlowPilot Frontend Utilities Suite', () => {
       'Ran macro "Escalate Billing Review"',
     );
     assert.equal(formatAuditEventSummary({ type: 'custom_sync_event' }), 'custom sync event');
+  });
+
+  it('ranks and filters public Help Center articles for self-service ticket deflection', () => {
+    const articles = [
+      { id: '1', title: 'Refund & Chargeback SLA Policy', category: 'billing', keywords: ['refund', 'invoice'], content: 'Refunds take 3-5 business days.' },
+      { id: '2', title: '2FA Lockout Recovery', category: 'account', keywords: ['2fa', 'password', 'login'], content: 'Reset authenticator tokens securely.' },
+    ];
+    assert.equal(filterPublicHelpArticles(articles, 'refund invoice').length, 1);
+    assert.equal(filterPublicHelpArticles(articles, 'refund invoice')[0].id, '1');
+    assert.equal(filterPublicHelpArticles(articles, '', 'account').map((a) => a.id).join(','), '2');
   });
 });

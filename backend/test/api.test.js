@@ -2122,4 +2122,18 @@ describe('FlowPilot Backend Integration Suite', () => {
       srv.close();
     }
   });
+
+  it('serves public Help Center Knowledge Base search without auth and filters cleanly', async () => {
+    const allRes = await fetch(`${BASE}/api/public/knowledge`);
+    assert.equal(allRes.status, 200);
+    const allArticles = await allRes.json();
+    assert.ok(Array.isArray(allArticles) && allArticles.length >= 3);
+    assert.equal('passwordHash' in allArticles[0], false);
+
+    const searchRes = await fetch(`${BASE}/api/public/knowledge?q=refund&category=billing`);
+    assert.equal(searchRes.status, 200);
+    const matched = await searchRes.json();
+    assert.ok(matched.length >= 1);
+    assert.equal(matched.every((a) => a.category === 'billing'), true);
+  });
 });

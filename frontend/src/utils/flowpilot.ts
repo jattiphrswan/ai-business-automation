@@ -706,3 +706,49 @@ export function formatAuditEventSummary(entry: { type: string; detail?: Record<s
       return entry.type.replace(/_/g, ' ');
   }
 }
+
+export interface PublicHelpArticle {
+  id: string;
+  title: string;
+  category: string;
+  keywords: string[];
+  content: string;
+}
+
+export function filterPublicHelpArticles<T extends PublicHelpArticle>(
+  articles: T[],
+  query = '',
+  category = 'all',
+): T[] {
+  const catLower = String(category || 'all').trim().toLowerCase();
+  const base =
+    catLower === 'all'
+      ? articles
+      : articles.filter((a) => String(a.category || 'general').toLowerCase() === catLower);
+
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return base;
+
+  const words = q
+    .split(/[^a-z0-9-]+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2);
+  if (words.length === 0) return base;
+
+  const scored: { article: T; score: number }[] = [];
+  for (const article of base) {
+    const titleLower = String(article.title || '').toLowerCase();
+    const contentLower = String(article.content || '').toLowerCase();
+    const kwList = (article.keywords || []).map((k) => String(k).toLowerCase());
+    let score = 0;
+
+    if (titleLower.includes(q)) score += 6;
+    for (const w of words) {
+      if (kwList.some((k) => k === w || k.includes(w))) score += 4;
+      if (titleLower.includes(w)) score += 3;
+      if (contentLower.includes(w)) score += 1;
+    }
+    if (score > 0) scored.push({ article, score });
+  }
+  return scored.sort((a, b) => b.score - a.score).map((s) => s.article);
+}

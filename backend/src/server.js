@@ -898,6 +898,47 @@ function findTicketForPortal(store, email, ref) {
   return match;
 }
 
+app.get('/api/public/knowledge', wrap(async (req, res) => {
+  const store = await readStore();
+  const q = String(req.query?.q || '').trim().toLowerCase();
+  const cat = String(req.query?.category || 'all').trim().toLowerCase();
+
+  let list = (store.knowledge || []).map((k) => ({
+    id: k.id,
+    title: k.title,
+    category: k.category || 'general',
+    keywords: Array.isArray(k.keywords) ? k.keywords : [],
+    content: k.content,
+  }));
+
+  if (cat && cat !== 'all') {
+    list = list.filter((k) => k.category.toLowerCase() === cat);
+  }
+  if (q) {
+    const words = q.split(/[^a-z0-9-]+/).map((w) => w.trim()).filter((w) => w.length >= 2);
+    if (words.length > 0) {
+      list = list
+        .map((k) => {
+          const titleL = k.title.toLowerCase();
+          const bodyL = k.content.toLowerCase();
+          const kws = k.keywords.map((x) => x.toLowerCase());
+          let score = titleL.includes(q) ? 6 : 0;
+          for (const w of words) {
+            if (kws.some((kw) => kw === w || kw.includes(w))) score += 4;
+            if (titleL.includes(w)) score += 3;
+            if (bodyL.includes(w)) score += 1;
+          }
+          return { k, score };
+        })
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.k);
+    }
+  }
+
+  res.json(list);
+}));
+
 app.post('/api/public/inquiries', wrap(async (req, res) => {
   const parsed = inquirySchema.safeParse({ ...(req.body || {}), channel: 'web_form' });
   if (!parsed.success) {

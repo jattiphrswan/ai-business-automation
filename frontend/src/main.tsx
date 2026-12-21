@@ -74,8 +74,9 @@ import {
   isTicketSnoozed,
   formatSnoozeCountdown,
   formatAuditEventSummary,
+  filterPublicHelpArticles,
 } from './utils/flowpilot.ts';
-import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView } from './utils/flowpilot.ts';
+import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView, PublicHelpArticle } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -756,6 +757,23 @@ function App() {
   const [portalRatingScore, setPortalRatingScore] = useState<number>(5);
   const [portalRatingComment, setPortalRatingComment] = useState('');
   const [portalRatingSubmitting, setPortalRatingSubmitting] = useState(false);
+  const [portalKnowledge, setPortalKnowledge] = useState<PublicHelpArticle[]>([]);
+  const [portalKbSearch, setPortalKbSearch] = useState('');
+  const [portalKbCategory, setPortalKbCategory] = useState('all');
+
+  useEffect(() => {
+    if (!portalMode || currentUser) return;
+    let active = true;
+    fetch(`${API}/api/public/knowledge`)
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (active && Array.isArray(data)) setPortalKnowledge(data);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [portalMode, currentUser]);
 
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [managedUsers, setManagedUsers] = useState<AuthUser[]>([]);
@@ -3452,6 +3470,31 @@ function App() {
                     onChange={(e) => setPortalForm({ ...portalForm, message: e.target.value })}
                   />
                 </div>
+                {(() => {
+                  const combined = `${portalForm.subject} ${portalForm.message}`.trim();
+                  if (combined.length < 3) return null;
+                  const suggestions = filterPublicHelpArticles(portalKnowledge, combined).slice(0, 3);
+                  if (suggestions.length === 0) return null;
+                  return (
+                    <div className="portal-deflection-box">
+                      <div className="portal-deflection-head">
+                        <BookOpen size={14} />
+                        <strong>Instant Help Center Answers</strong>
+                      </div>
+                      <div className="portal-deflection-list">
+                        {suggestions.map((art) => (
+                          <div key={art.id} className="portal-deflection-item">
+                            <div className="template-row-head">
+                              <strong>{art.title}</strong>
+                              <span className="tag category">{art.category}</span>
+                            </div>
+                            <p>{art.content}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
                 <button type="submit" className="btn-primary" disabled={portalSubmitting}>
                   <Send size={15} />
                   <span>{portalSubmitting ? 'Submitting...' : 'Submit Request'}</span>
@@ -3592,6 +3635,59 @@ function App() {
               )}
             </section>
           </div>
+
+          {portalKnowledge.length > 0 && (
+            <section className="card" style={{ marginTop: 20 }}>
+              <div className="card-header space-between">
+                <div>
+                  <h2>Browse Help Center &amp; Policies</h2>
+                  <p>Find immediate answers across billing, security, enterprise plans, and support SLAs.</p>
+                </div>
+                <div className="search-wrap" style={{ minWidth: 230 }}>
+                  <Search size={14} />
+                  <input
+                    type="text"
+                    aria-label="Search help articles"
+                    placeholder="Search help topics..."
+                    value={portalKbSearch}
+                    onChange={(e) => setPortalKbSearch(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="chip-group" style={{ marginBottom: 12 }}>
+                {['all', 'billing', 'sales', 'support', 'account', 'general'].map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`chip ${portalKbCategory === cat ? 'active' : ''}`}
+                    onClick={() => setPortalKbCategory(cat)}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+              <div className="portal-kb-grid">
+                {filterPublicHelpArticles(portalKnowledge, portalKbSearch, portalKbCategory).map((art) => (
+                  <article key={art.id} className="portal-kb-card">
+                    <div className="template-row-head">
+                      <strong>{art.title}</strong>
+                      <span className="tag category">{art.category}</span>
+                    </div>
+                    <p>{art.content}</p>
+                    {art.keywords?.length > 0 && (
+                      <div className="kb-keywords">
+                        {art.keywords.slice(0, 5).map((kw) => (
+                          <span key={kw} className="tag engine">
+                            #{kw}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       </div>
     );
