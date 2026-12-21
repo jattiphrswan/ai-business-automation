@@ -2136,4 +2136,39 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.ok(matched.length >= 1);
     assert.equal(matched.every((a) => a.category === 'billing'), true);
   });
+
+  it('manages ticket verification checklists with RBAC isolation and clean completion toggling', async () => {
+    const ticket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Checklist Client',
+      email: 'checklist@example.com',
+      subject: 'Account 2FA hardware token reset request',
+      message: 'Please reset our hardware MFA security key after domain check.',
+      channel: 'email',
+    });
+    assert.equal(ticket.status, 201);
+
+    // Auditor cannot add checklist steps (lacks editDrafts)
+    const auditorDeny = await api(`/api/inquiries/${ticket.data.id}/checklist`, 'POST', auth(auditorToken), {
+      text: 'Verify corporate domain ownership',
+    });
+    assert.equal(auditorDeny.status, 403);
+
+    const added = await api(`/api/inquiries/${ticket.data.id}/checklist`, 'POST', auth(managerToken), {
+      text: 'Verify corporate domain ownership',
+    });
+    assert.equal(added.status, 201);
+    assert.equal(added.data.checklist.length, 1);
+    const stepId = added.data.checklist[0].id;
+    assert.equal(added.data.checklist[0].done, false);
+
+    const toggled = await api(`/api/inquiries/${ticket.data.id}/checklist/${stepId}`, 'PATCH', auth(managerToken), {
+      done: true,
+    });
+    assert.equal(toggled.status, 200);
+    assert.equal(toggled.data.checklist[0].done, true);
+
+    const deleted = await api(`/api/inquiries/${ticket.data.id}/checklist/${stepId}`, 'DELETE', auth(managerToken));
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.data.checklist.length, 0);
+  });
 });

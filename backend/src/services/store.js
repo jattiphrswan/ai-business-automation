@@ -184,6 +184,7 @@ const TABLE_SCHEMA_SQL = `
     csat_json TEXT,
     tags_json TEXT,
     snooze_json TEXT,
+    checklist_json TEXT,
     archived_at TEXT,
     sent_at TEXT,
     created_at TEXT NOT NULL,
@@ -278,6 +279,7 @@ function mapRowsToStore({ contacts, inquiries, auditRows, webhookRows, rulesJson
       ...(row.csat_json ? { csat: JSON.parse(row.csat_json) } : {}),
       tags: row.tags_json ? JSON.parse(row.tags_json) : [],
       ...(row.snooze_json ? { snooze: JSON.parse(row.snooze_json) } : {}),
+      checklist: row.checklist_json ? JSON.parse(row.checklist_json) : [],
       ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
       ...(row.sent_at ? { sentAt: row.sent_at } : {}),
       createdAt: row.created_at,
@@ -325,7 +327,7 @@ async function createSqliteAdapter() {
   const db = new DatabaseSync(dbPath);
   db.exec(`PRAGMA journal_mode = WAL; ${TABLE_SCHEMA_SQL}`);
   const cols = new Set(db.prepare('PRAGMA table_info(inquiries)').all().map((c) => c.name));
-  for (const [col, def] of [['delivery_json', 'TEXT'], ['assignee', 'TEXT'], ['notes_json', 'TEXT'], ['thread_json', 'TEXT'], ['csat_json', 'TEXT'], ['tags_json', 'TEXT'], ['snooze_json', 'TEXT'], ['archived_at', 'TEXT']]) {
+  for (const [col, def] of [['delivery_json', 'TEXT'], ['assignee', 'TEXT'], ['notes_json', 'TEXT'], ['thread_json', 'TEXT'], ['csat_json', 'TEXT'], ['tags_json', 'TEXT'], ['snooze_json', 'TEXT'], ['checklist_json', 'TEXT'], ['archived_at', 'TEXT']]) {
     if (!cols.has(col)) db.exec(`ALTER TABLE inquiries ADD COLUMN ${col} ${def};`);
   }
 
@@ -352,8 +354,8 @@ async function createSqliteAdapter() {
         INSERT INTO inquiries (
           id, name, email, subject, message, channel, contact_id,
           classification_json, draft, status, decision_reason, is_edited,
-          sla_target_hours, sla_deadline, delivery_json, assignee, notes_json, thread_json, csat_json, tags_json, snooze_json, archived_at, sent_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          sla_target_hours, sla_deadline, delivery_json, assignee, notes_json, thread_json, csat_json, tags_json, snooze_json, checklist_json, archived_at, sent_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const item of store.inquiries) {
         insInquiry.run(
@@ -368,6 +370,7 @@ async function createSqliteAdapter() {
           item.csat ? JSON.stringify(item.csat) : null,
           item.tags?.length ? JSON.stringify(item.tags) : null,
           item.snooze ? JSON.stringify(item.snooze) : null,
+          item.checklist?.length ? JSON.stringify(item.checklist) : null,
           item.archivedAt || null,
           item.sentAt || null,
           item.createdAt, item.updatedAt || item.createdAt
@@ -487,6 +490,7 @@ async function createPostgresAdapter(connectionString) {
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS csat_json TEXT;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS tags_json TEXT;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS snooze_json TEXT;
+    ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS checklist_json TEXT;
     ALTER TABLE inquiries ADD COLUMN IF NOT EXISTS archived_at TEXT;
     ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
     ALTER TABLE webhook_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
@@ -510,8 +514,8 @@ async function createPostgresAdapter(connectionString) {
           `INSERT INTO inquiries (
             id, name, email, subject, message, channel, contact_id,
             classification_json, draft, status, decision_reason, is_edited,
-            sla_target_hours, sla_deadline, delivery_json, assignee, notes_json, thread_json, csat_json, tags_json, snooze_json, archived_at, sent_at, created_at, updated_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)`,
+            sla_target_hours, sla_deadline, delivery_json, assignee, notes_json, thread_json, csat_json, tags_json, snooze_json, checklist_json, archived_at, sent_at, created_at, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`,
           [
             item.id, item.name, item.email, item.subject, item.message,
             item.channel || 'web_form', item.contactId || '', JSON.stringify(item.classification || {}),
@@ -524,6 +528,7 @@ async function createPostgresAdapter(connectionString) {
             item.csat ? JSON.stringify(item.csat) : null,
             item.tags?.length ? JSON.stringify(item.tags) : null,
             item.snooze ? JSON.stringify(item.snooze) : null,
+            item.checklist?.length ? JSON.stringify(item.checklist) : null,
             item.archivedAt || null,
             item.sentAt || null,
             item.createdAt, item.updatedAt || item.createdAt,

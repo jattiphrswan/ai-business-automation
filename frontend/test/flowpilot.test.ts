@@ -20,6 +20,7 @@ import {
   extractMentionedUsers,
   formatAuditEventSummary,
   filterPublicHelpArticles,
+  computeChecklistProgress,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -400,5 +401,13 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(filterPublicHelpArticles(articles, 'refund invoice').length, 1);
     assert.equal(filterPublicHelpArticles(articles, 'refund invoice')[0].id, '1');
     assert.equal(filterPublicHelpArticles(articles, '', 'account').map((a) => a.id).join(','), '2');
+  });
+
+  it('computes checklist progress counts and percentages accurately', () => {
+    assert.deepEqual(computeChecklistProgress([]), { total: 0, completed: 0, pct: 0 });
+    assert.deepEqual(
+      computeChecklistProgress([{ done: true }, { done: false }, { done: true }]),
+      { total: 3, completed: 2, pct: 67 },
+    );
   });
 });

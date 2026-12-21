@@ -75,6 +75,7 @@ import {
   formatSnoozeCountdown,
   formatAuditEventSummary,
   filterPublicHelpArticles,
+  computeChecklistProgress,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView, PublicHelpArticle } from './utils/flowpilot.ts';
 
@@ -227,6 +228,13 @@ interface Inquiry {
     snoozedBy?: string;
     snoozedAt?: string;
   } | null;
+  checklist?: {
+    id: string;
+    text: string;
+    done: boolean;
+    updatedBy?: string;
+    at: string;
+  }[];
   archivedAt?: string;
   sentAt?: string;
   createdAt: string;
@@ -844,6 +852,8 @@ function App() {
   // Team Assignment & Internal Notes state
   const [noteTextById, setNoteTextById] = useState<Record<string, string>>({});
   const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+  const [checklistTextById, setChecklistTextById] = useState<Record<string, string>>({});
+  const [savingChecklistId, setSavingChecklistId] = useState<string | null>(null);
   const [replyTextById, setReplyTextById] = useState<Record<string, string>>({});
   const [savingReplyId, setSavingReplyId] = useState<string | null>(null);
 
@@ -2925,6 +2935,59 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingNoteId(null);
+    }
+  }
+
+  async function handleAddChecklistItem(id: string) {
+    if (!hasPerm('editDrafts')) return;
+    const text = (checklistTextById[id] || '').trim();
+    if (text.length < 2) return;
+    setSavingChecklistId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/checklist`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not add checklist step.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+      setChecklistTextById((prev) => ({ ...prev, [id]: '' }));
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingChecklistId(null);
+    }
+  }
+
+  async function handleToggleChecklistItem(id: string, itemId: string, done: boolean) {
+    if (!hasPerm('editDrafts')) return;
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/checklist/${itemId}`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ done }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update checklist step.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    }
+  }
+
+  async function handleRemoveChecklistItem(id: string, itemId: string) {
+    if (!hasPerm('editDrafts')) return;
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/checklist/${itemId}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not remove checklist step.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
     }
   }
 
@@ -7480,6 +7543,20 @@ function App() {
                             );
                           })()}
                           {renderSlaBadge(item)}
+                          {(() => {
+                            const prog = computeChecklistProgress(item.checklist);
+                            return prog.total > 0 ? (
+                              <span
+                                className={`checklist-pill ${prog.completed === prog.total ? 'complete' : ''}`}
+                                title={`${prog.completed} of ${prog.total} verification steps completed`}
+                              >
+                                <CheckCircle2 size={11} />
+                                <span>
+                                  {prog.completed}/{prog.total} checks
+                                </span>
+                              </span>
+                            ) : null;
+                          })()}
                           {isTicketSnoozed(item) && item.snooze?.until && (
                             <span
                               className="snooze-pill"
@@ -7967,6 +8044,85 @@ function App() {
                                     </button>
                                   </div>
                                   </>
+                                )}
+
+                                {(hasPerm('editDrafts') || (item.checklist || []).length > 0) && (
+                                  <div className="ticket-checklist-box">
+                                    {(() => {
+                                      const prog = computeChecklistProgress(item.checklist);
+                                      return (
+                                        <div className="checklist-head">
+                                          <div className="collab-title">
+                                            <ShieldCheck size={13} />
+                                            <span>Verification Checklist</span>
+                                          </div>
+                                          {prog.total > 0 && (
+                                            <span className="checklist-summary-text">
+                                              {prog.completed}/{prog.total} done ({prog.pct}%)
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })()}
+                                    {(item.checklist || []).length > 0 && (
+                                      <div className="checklist-items">
+                                        {(item.checklist || []).map((step) => (
+                                          <div key={step.id} className={`checklist-row ${step.done ? 'done' : ''}`}>
+                                            <label className="checklist-label">
+                                              <input
+                                                type="checkbox"
+                                                disabled={!hasPerm('editDrafts')}
+                                                checked={step.done}
+                                                onChange={(e) =>
+                                                  void handleToggleChecklistItem(item.id, step.id, e.target.checked)
+                                                }
+                                              />
+                                              <span>{step.text}</span>
+                                            </label>
+                                            {hasPerm('editDrafts') && (
+                                              <button
+                                                type="button"
+                                                className="tag-remove-btn"
+                                                aria-label={`Remove checklist item ${step.text}`}
+                                                onClick={() => void handleRemoveChecklistItem(item.id, step.id)}
+                                              >
+                                                ×
+                                              </button>
+                                            )}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {hasPerm('editDrafts') && (
+                                      <div className="note-composer" style={{ marginTop: 6 }}>
+                                        <input
+                                          type="text"
+                                          placeholder="Add SOP verification step (e.g. Confirm invoice ID)..."
+                                          value={checklistTextById[item.id] || ''}
+                                          onChange={(e) =>
+                                            setChecklistTextById((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              void handleAddChecklistItem(item.id);
+                                            }
+                                          }}
+                                        />
+                                        <button
+                                          type="button"
+                                          className="btn-secondary"
+                                          disabled={
+                                            savingChecklistId === item.id ||
+                                            (checklistTextById[item.id] || '').trim().length < 2
+                                          }
+                                          onClick={() => void handleAddChecklistItem(item.id)}
+                                        >
+                                          {savingChecklistId === item.id ? 'Adding...' : 'Add Step'}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
                                 )}
 
                                 <div className="ticket-tags-editor">

@@ -47,6 +47,13 @@ export interface FlowInquiry {
     snoozedBy?: string;
     snoozedAt?: string;
   } | null;
+  checklist?: {
+    id: string;
+    text: string;
+    done: boolean;
+    updatedBy?: string;
+    at: string;
+  }[];
   createdAt: string;
   classification: {
     category: string;
@@ -702,6 +709,12 @@ export function formatAuditEventSummary(entry: { type: string; detail?: Record<s
       return `Customer reply received (turn ${d.turnCount ?? 2})`;
     case 'ticket_rated':
       return `Customer submitted ${d.rating}/5 ★ CSAT rating`;
+    case 'checklist_item_added':
+      return d.text ? `Added checklist step: "${d.text}"` : 'Added verification checklist step';
+    case 'checklist_item_updated':
+      return d.done ? `Completed checklist step: "${d.text || ''}"` : `Reopened checklist step: "${d.text || ''}"`;
+    case 'checklist_item_removed':
+      return 'Removed checklist step';
     default:
       return entry.type.replace(/_/g, ' ');
   }
@@ -751,4 +764,14 @@ export function filterPublicHelpArticles<T extends PublicHelpArticle>(
     if (score > 0) scored.push({ article, score });
   }
   return scored.sort((a, b) => b.score - a.score).map((s) => s.article);
+}
+
+export function computeChecklistProgress(
+  checklist?: { done?: boolean }[] | null,
+): { total: number; completed: number; pct: number } {
+  const list = Array.isArray(checklist) ? checklist : [];
+  const total = list.length;
+  if (total === 0) return { total: 0, completed: 0, pct: 0 };
+  const completed = list.filter((item) => Boolean(item?.done)).length;
+  return { total, completed, pct: Math.round((completed / total) * 100) };
 }

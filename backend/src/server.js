@@ -122,6 +122,15 @@ const noteSchema = z.object({
   text: z.string().trim().min(2, 'Note must be at least 2 characters').max(1000),
 });
 
+const checklistItemSchema = z.object({
+  text: z.string().trim().min(2, 'Checklist item must be at least 2 characters').max(200),
+});
+
+const checklistPatchSchema = z.object({
+  done: z.boolean().optional(),
+  text: z.string().trim().min(2).max(200).optional(),
+});
+
 const templateSchema = z.object({
   name: z.string().trim().min(2, 'Template name is required').max(60),
   category: z.enum(['billing', 'sales', 'support', 'account', 'general']).default('general'),
@@ -3032,6 +3041,124 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
   await writeStore(store);
   broadcastSync('inquiries_updated', { actor: user.name });
   res.status(201).json(inquiry);
+}));
+
+// Ticket Resolution Verification Checklists
+app.post('/api/inquiries/:id/checklist', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Operator permission is required to manage checklists.')) {
+    return;
+  }
+
+  const parsed = checklistItemSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid checklist item' });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  if (!Array.isArray(inquiry.checklist)) inquiry.checklist = [];
+  if (inquiry.checklist.length >= 20) {
+    return res.status(400).json({ error: 'Maximum of 20 checklist items per ticket reached.' });
+  }
+
+  const now = new Date().toISOString();
+  const entry = {
+    id: crypto.randomUUID(),
+    text: parsed.data.text,
+    done: false,
+    updatedBy: user.name,
+    at: now,
+  };
+  inquiry.checklist.push(entry);
+  inquiry.updatedAt = now;
+
+  logAudit(store, 'checklist_item_added', inquiry.id, {
+    itemId: entry.id,
+    text: entry.text,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.status(201).json(inquiry);
+}));
+
+app.patch('/api/inquiries/:id/checklist/:itemId', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Operator permission is required to update checklists.')) {
+    return;
+  }
+
+  const parsed = checklistPatchSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid checklist update' });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  const target = (inquiry.checklist || []).find((c) => c.id === req.params.itemId);
+  if (!target) return res.status(404).json({ error: 'Checklist item not found' });
+
+  const now = new Date().toISOString();
+  if (parsed.data.done !== undefined) target.done = parsed.data.done;
+  if (parsed.data.text !== undefined) target.text = parsed.data.text;
+  target.updatedBy = user.name;
+  target.at = now;
+  inquiry.updatedAt = now;
+
+  logAudit(store, 'checklist_item_updated', inquiry.id, {
+    itemId: target.id,
+    text: target.text,
+    done: target.done,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json(inquiry);
+}));
+
+app.delete('/api/inquiries/:id/checklist/:itemId', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Operator permission is required to delete checklist items.')) {
+    return;
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  const exists = (inquiry.checklist || []).some((c) => c.id === req.params.itemId);
+  if (!exists) return res.status(404).json({ error: 'Checklist item not found' });
+
+  inquiry.checklist = (inquiry.checklist || []).filter((c) => c.id !== req.params.itemId);
+  inquiry.updatedAt = new Date().toISOString();
+
+  logAudit(store, 'checklist_item_removed', inquiry.id, {
+    itemId: req.params.itemId,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json(inquiry);
 }));
 
 // Archive or Restore Ticket
