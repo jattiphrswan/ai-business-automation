@@ -620,3 +620,41 @@ export function redactSensitiveContent(text: string): { text: string; redactedCo
   });
   return { text: out, redactedCount };
 }
+
+export function getMentionHandle(user: { name: string; email?: string }): string {
+  if (user.email && user.email.includes('@')) {
+    return user.email.split('@')[0].trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  }
+  return user.name.trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9_-]/g, '');
+}
+
+export function extractMentionedUsers<T extends { id?: string; name: string; email?: string; active?: boolean }>(
+  text: string,
+  users: T[],
+  excludeUserName?: string,
+): T[] {
+  const input = String(text || '');
+  const tokens = new Set<string>();
+  for (const m of input.matchAll(/(?:^|[\s(])@([a-z0-9._-]{2,40})/gi)) {
+    tokens.add(m[1].toLowerCase());
+  }
+  if (tokens.size === 0) return [];
+
+  const matched: T[] = [];
+  const seen = new Set<string>();
+  for (const u of users || []) {
+    if (u.active === false) continue;
+    if (excludeUserName && u.name === excludeUserName) continue;
+    const emailLocal = u.email && u.email.includes('@') ? u.email.split('@')[0].trim().toLowerCase() : '';
+    const firstWord = u.name.trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+    const collapsed = u.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if ((emailLocal && tokens.has(emailLocal)) || (firstWord && tokens.has(firstWord)) || (collapsed && tokens.has(collapsed))) {
+      const key = u.id || u.name;
+      if (!seen.has(key)) {
+        seen.add(key);
+        matched.push(u);
+      }
+    }
+  }
+  return matched;
+}

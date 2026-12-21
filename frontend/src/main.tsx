@@ -116,8 +116,9 @@ interface AuthUser {
 interface TeamMember {
   id: string;
   name: string;
-  title: string;
+  title?: string;
   role: UserRole;
+  mentionHandle?: string;
 }
 
 const PERMISSION_META: { key: PermissionKey; label: string; hint: string }[] = [
@@ -180,6 +181,7 @@ interface InternalNote {
   author: string;
   role: string;
   text: string;
+  mentions?: string[];
   at: string;
 }
 
@@ -718,6 +720,7 @@ function App() {
   const [selectedTag, setSelectedTag] = useState<string>('all');
   const [tagInputById, setTagInputById] = useState<Record<string, string>>({});
   const [savingTagsId, setSavingTagsId] = useState<string | null>(null);
+  const [savingTriageId, setSavingTriageId] = useState<string | null>(null);
   const [snoozingId, setSnoozingId] = useState<string | null>(null);
   const [snoozeReasonById, setSnoozeReasonById] = useState<Record<string, string>>({});
   const [bulkTagInput, setBulkTagInput] = useState<string>('');
@@ -2524,12 +2527,41 @@ function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not save internal note.');
       setNoteTextById((prev) => ({ ...prev, [id]: '' }));
-      setFeedback({ text: 'Internal team note added (private to operators).', type: 'success' });
+      const notified = data?.notes?.[0]?.mentions;
+      setFeedback({
+        text: notified?.length
+          ? `Internal note saved & @mentioned ${notified.join(', ')}.`
+          : 'Internal team note added (private to operators).',
+        type: 'success',
+      });
       await fetchData();
     } catch (err) {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingNoteId(null);
+    }
+  }
+
+  async function handleTriageOverride(id: string, patch: { category?: string; priority?: 'high' | 'normal' }) {
+    if (!hasPerm('editDrafts')) return;
+    setSavingTriageId(id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${id}/triage`, {
+        method: 'PATCH',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not update ticket triage.');
+      setInquiries((prev) => prev.map((inq) => (inq.id === id ? data : inq)));
+      setFeedback({
+        text: `Updated triage to ${data.classification.category} · ${data.classification.priority} priority (SLA recalculated).`,
+        type: 'success',
+      });
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setSavingTriageId(null);
     }
   }
 
@@ -6543,6 +6575,39 @@ function App() {
                                     <span>Internal Team Notes &amp; Assignment</span>
                                   </div>
                                   <div className="assign-control">
+                                    {!item.archivedAt && item.status !== 'sent' && (
+                                      <>
+                                        <label htmlFor={`triage-cat-${item.id}`}>Category:</label>
+                                        <select
+                                          id={`triage-cat-${item.id}`}
+                                          disabled={!hasPerm('editDrafts') || savingTriageId === item.id}
+                                          value={item.classification.category}
+                                          onChange={(e) =>
+                                            void handleTriageOverride(item.id, { category: e.target.value })
+                                          }
+                                        >
+                                          {['billing', 'support', 'sales', 'account', 'general'].map((cat) => (
+                                            <option key={cat} value={cat}>
+                                              {cat}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        <label htmlFor={`triage-pri-${item.id}`}>Priority:</label>
+                                        <select
+                                          id={`triage-pri-${item.id}`}
+                                          disabled={!hasPerm('editDrafts') || savingTriageId === item.id}
+                                          value={item.classification.priority}
+                                          onChange={(e) =>
+                                            void handleTriageOverride(item.id, {
+                                              priority: e.target.value as 'high' | 'normal',
+                                            })
+                                          }
+                                        >
+                                          <option value="normal">normal</option>
+                                          <option value="high">high</option>
+                                        </select>
+                                      </>
+                                    )}
                                     <label htmlFor={`assign-${item.id}`}>Owner:</label>
                                     <select
                                       id={`assign-${item.id}`}
@@ -6654,6 +6719,11 @@ function App() {
                                         <div className="note-meta">
                                           <strong>{note.author}</strong>
                                           <span className="note-role">{note.role}</span>
+                                          {(note.mentions || []).map((m) => (
+                                            <span className="note-mention-pill" key={m}>
+                                              @{m.split(' ')[0]}
+                                            </span>
+                                          ))}
                                           <span className="time-ago">
                                             {new Date(note.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                           </span>
@@ -6665,11 +6735,37 @@ function App() {
                                 )}
 
                                 {hasPerm('editDrafts') && (
-                                  <div className="note-composer">
-                                    <input
-                                      type="text"
-                                      placeholder="Add internal note (never sent to customer)..."
-                                      value={noteTextById[item.id] || ''}
+                                  <>
+                                    {teamMembers.some((m) => m.name !== currentUser?.name && m.mentionHandle) && (
+                                      <div className="mention-chips-row">
+                                        <span className="mention-chips-label">Notify teammate:</span>
+                                        {teamMembers
+                                          .filter((m) => m.name !== currentUser?.name && m.mentionHandle)
+                                          .map((m) => (
+                                            <button
+                                              key={m.id}
+                                              type="button"
+                                              className="mention-insert-btn"
+                                              onClick={() =>
+                                                setNoteTextById((prev) => {
+                                                  const cur = prev[item.id] || '';
+                                                  const handle = `@${m.mentionHandle}`;
+                                                  if (cur.includes(handle)) return prev;
+                                                  const sep = cur.trim().length > 0 && !cur.endsWith(' ') ? ' ' : '';
+                                                  return { ...prev, [item.id]: `${cur}${sep}${handle} ` };
+                                                })
+                                              }
+                                            >
+                                              @{m.mentionHandle}
+                                            </button>
+                                          ))}
+                                      </div>
+                                    )}
+                                    <div className="note-composer">
+                                      <input
+                                        type="text"
+                                        placeholder="Add internal note (use @sarah, @marcus to mention teammates)..."
+                                        value={noteTextById[item.id] || ''}
                                       onChange={(e) =>
                                         setNoteTextById((prev) => ({ ...prev, [item.id]: e.target.value }))
                                       }
@@ -6689,6 +6785,7 @@ function App() {
                                       {savingNoteId === item.id ? 'Saving...' : 'Add Note'}
                                     </button>
                                   </div>
+                                  </>
                                 )}
 
                                 <div className="ticket-tags-editor">

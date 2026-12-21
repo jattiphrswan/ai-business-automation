@@ -247,6 +247,15 @@ const snoozeTicketSchema = z.object({
   reason: z.string().trim().max(180).optional().default(''),
 });
 
+const triageOverrideSchema = z
+  .object({
+    category: z.enum(['billing', 'support', 'sales', 'account', 'general']).optional(),
+    priority: z.enum(['high', 'normal']).optional(),
+  })
+  .refine((v) => v.category !== undefined || v.priority !== undefined, {
+    message: 'Provide category or priority to re-triage this ticket.',
+  });
+
 const loginSchema = z.object({
   email: z.string().trim().email('Valid email is required'),
   password: z.string().min(1, 'Password is required'),
@@ -521,13 +530,45 @@ app.post('/api/auth/change-password', wrap(async (req, res) => {
   res.json({ ok: true, message: 'Password updated successfully.' });
 }));
 
-// Active Operator Roster (for ticket assignment dropdowns)
+// Active Operator Roster (for ticket assignment dropdowns & @mentions)
+function buildMentionHandle(user) {
+  if (user?.email && user.email.includes('@')) {
+    return user.email.split('@')[0].trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  }
+  return String(user?.name || '').trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9_-]/g, '');
+}
+
+function extractMentionedUsers(text, users, excludeUserName = '') {
+  const tokens = new Set();
+  for (const m of String(text || '').matchAll(/(?:^|[\s(])@([a-z0-9._-]{2,40})/gi)) {
+    tokens.add(m[1].toLowerCase());
+  }
+  if (tokens.size === 0) return [];
+  const matched = [];
+  const seen = new Set();
+  for (const u of users || []) {
+    if (u.active === false) continue;
+    if (excludeUserName && u.name === excludeUserName) continue;
+    const emailLocal = u.email && u.email.includes('@') ? u.email.split('@')[0].trim().toLowerCase() : '';
+    const firstWord = String(u.name || '').trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+    const collapsed = String(u.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if ((emailLocal && tokens.has(emailLocal)) || (firstWord && tokens.has(firstWord)) || (collapsed && tokens.has(collapsed))) {
+      const key = u.id || u.name;
+      if (!seen.has(key)) {
+        seen.add(key);
+        matched.push(u);
+      }
+    }
+  }
+  return matched;
+}
+
 app.get('/api/team', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
   const team = (auth.store.users || [])
     .filter((u) => u.active && u.role !== 'auditor')
-    .map((u) => ({ id: u.id, name: u.name, role: u.role }));
+    .map((u) => ({ id: u.id, name: u.name, role: u.role, mentionHandle: buildMentionHandle(u) }));
   res.json(team);
 }));
 
@@ -2519,6 +2560,66 @@ app.patch('/api/inquiries/:id/assign', wrap(async (req, res) => {
   res.json(inquiry);
 }));
 
+// Human-in-the-Loop Ticket Category & Priority Override
+app.patch('/api/inquiries/:id/triage', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Editing permission is required to re-triage tickets.')) {
+    return;
+  }
+
+  const parsed = triageOverrideSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid triage update', issues: parsed.error.flatten() });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+  if (inquiry.archivedAt || inquiry.status === 'sent') {
+    return res.status(400).json({ error: 'Archived or dispatched tickets cannot be re-triaged.' });
+  }
+
+  const prevCategory = inquiry.classification?.category || 'general';
+  const prevPriority = inquiry.classification?.priority || 'normal';
+  const nextCategory = parsed.data.category || prevCategory;
+  const nextPriority = parsed.data.priority || prevPriority;
+
+  const rules = store.rules || DEFAULT_RULES;
+  const slaTargetHours = nextPriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
+  const createdMs = Date.parse(inquiry.createdAt) || Date.now();
+  const flaggedByCategory = Array.isArray(rules.alwaysFlagCategories) && rules.alwaysFlagCategories.includes(nextCategory);
+  const requiresApproval = Boolean(inquiry.classification?.requiresApproval || flaggedByCategory || nextPriority === 'high');
+
+  inquiry.classification = {
+    ...(inquiry.classification || {}),
+    category: nextCategory,
+    priority: nextPriority,
+    requiresApproval,
+    method: 'human-override',
+  };
+  if (requiresApproval && inquiry.status === 'draft_ready') {
+    inquiry.status = 'pending_approval';
+  }
+  inquiry.slaTargetHours = slaTargetHours;
+  inquiry.slaDeadline = new Date(createdMs + slaTargetHours * 3600 * 1000).toISOString();
+  inquiry.updatedAt = new Date().toISOString();
+
+  logAudit(store, 'ticket_triaged', inquiry.id, {
+    from: { category: prevCategory, priority: prevPriority },
+    to: { category: nextCategory, priority: nextPriority },
+    slaTargetHours,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json(inquiry);
+}));
+
 // Add Internal Team Note (Private to operators, never dispatched to customers)
 app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
@@ -2539,19 +2640,34 @@ app.post('/api/inquiries/:id/notes', wrap(async (req, res) => {
     return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
   }
 
+  const mentionedUsers = extractMentionedUsers(parsed.data.text, store.users || [], user.name);
   const note = {
     id: crypto.randomUUID(),
     author: user.name,
     role: user.role,
     text: parsed.data.text,
+    ...(mentionedUsers.length > 0 ? { mentions: mentionedUsers.map((m) => m.name) } : {}),
     at: new Date().toISOString(),
   };
 
   inquiry.notes = [note, ...(inquiry.notes || [])];
   inquiry.updatedAt = note.at;
 
+  for (const targetUser of mentionedUsers) {
+    pushNotification(store, {
+      type: 'note_mention',
+      severity: 'warning',
+      title: `@${user.name.split(' ')[0]} mentioned you on #${inquiry.id.slice(0, 8)}`,
+      body: `"${inquiry.subject}": ${parsed.data.text.slice(0, 100)}`,
+      inquiryId: inquiry.id,
+      assignee: targetUser.name,
+      actor: user.name,
+    });
+  }
+
   logAudit(store, 'internal_note_added', inquiry.id, {
     noteId: note.id,
+    mentions: note.mentions || [],
     actor: user.name,
     role: user.role,
   });

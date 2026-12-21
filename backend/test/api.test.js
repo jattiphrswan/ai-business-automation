@@ -1715,4 +1715,52 @@ describe('FlowPilot Backend Integration Suite', () => {
       true,
     );
   });
+
+  it('supports manual Category/Priority triage override with SLA recalculation and @mention note notifications', async () => {
+    const ticket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Triage Customer',
+      email: 'triage.customer@example.com',
+      subject: 'Question on onboarding setup timeline',
+      message: 'Could you confirm expected kickoff dates for our team workspace?',
+      channel: 'web_form',
+    });
+    assert.equal(ticket.status, 201);
+    assert.equal(ticket.data.classification.priority, 'normal');
+
+    // Auditor cannot override triage
+    const auditorDeny = await api(`/api/inquiries/${ticket.data.id}/triage`, 'PATCH', auth(auditorToken), {
+      priority: 'high',
+    });
+    assert.equal(auditorDeny.status, 403);
+
+    // Manager overrides category to billing and priority to high -> 2h SLA + pending_approval
+    const triaged = await api(`/api/inquiries/${ticket.data.id}/triage`, 'PATCH', auth(managerToken), {
+      category: 'billing',
+      priority: 'high',
+    });
+    assert.equal(triaged.status, 200);
+    assert.equal(triaged.data.classification.category, 'billing');
+    assert.equal(triaged.data.classification.priority, 'high');
+    assert.equal(triaged.data.classification.method, 'human-override');
+    assert.equal(triaged.data.slaTargetHours, 2);
+    assert.equal(triaged.data.status, 'pending_approval');
+
+    // Internal note with @sarah and @marcus triggers note_mention notifications cleanly
+    const teamRes = await api('/api/team', 'GET', auth(managerToken));
+    assert.equal(teamRes.status, 200);
+    assert.equal(teamRes.data.some((m) => m.mentionHandle === 'sarah'), true);
+
+    const noted = await api(`/api/inquiries/${ticket.data.id}/notes`, 'POST', auth(managerToken), {
+      text: 'Looping in @sarah for invoice terms and @marcus for SSO prep.',
+    });
+    assert.equal(noted.status, 201);
+    assert.deepEqual(noted.data.notes[0].mentions, ['Sarah Chen (Billing)', 'Marcus Vance (Tech Ops)']);
+
+    const marcusNotifs = await api('/api/notifications', 'GET', auth(marcusToken));
+    assert.equal(marcusNotifs.status, 200);
+    assert.equal(
+      marcusNotifs.data.items.some((n) => n.type === 'note_mention' && n.inquiryId === ticket.data.id),
+      true,
+    );
+  });
 });

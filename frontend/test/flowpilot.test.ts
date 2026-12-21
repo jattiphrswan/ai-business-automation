@@ -16,6 +16,8 @@ import {
   buildOperationsDigestMarkdown,
   isTicketSnoozed,
   formatSnoozeCountdown,
+  getMentionHandle,
+  extractMentionedUsers,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -355,5 +357,20 @@ describe('FlowPilot Frontend Utilities Suite', () => {
       applyQuickViewPreset(mixed, 'sla_risk', 'Sarah Chen (Billing)', rules, baseNow).some((x) => x.id === 'snooze-inq-1'),
       false,
     );
+  });
+
+  it('extracts unique active teammate @mentions while ignoring email domains and inactive users', () => {
+    const team = [
+      { id: 'u1', name: 'Sarah Chen (Billing)', email: 'sarah@flowpilot.ai', active: true },
+      { id: 'u2', name: 'Marcus Vance (Tech Ops)', email: 'marcus@flowpilot.ai', active: true },
+      { id: 'u3', name: 'Former Agent', email: 'former@flowpilot.ai', active: false },
+    ];
+    assert.equal(getMentionHandle(team[0]), 'sarah');
+    const matched = extractMentionedUsers(
+      'Hey @sarah please check customer@example.com with @Marcus and @former!',
+      team,
+      'Marcus Vance (Tech Ops)',
+    );
+    assert.deepEqual(matched.map((u) => u.id), ['u1']);
   });
 });
