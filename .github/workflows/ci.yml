@@ -35,6 +35,7 @@ jobs:
       - name: Run frontend unit tests
         run: npm --prefix frontend test
       - name: TypeScript typecheck and Vite production build
+        working-directory: frontend
         run: |
-          npx --prefix frontend tsc --noEmit
-          npm --prefix frontend run build
+          npx tsc --noEmit
+          npm run build
