@@ -76,8 +76,9 @@ import {
   formatAuditEventSummary,
   filterPublicHelpArticles,
   computeChecklistProgress,
+  filterAuditLogsList,
 } from './utils/flowpilot.ts';
-import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView, PublicHelpArticle } from './utils/flowpilot.ts';
+import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView, PublicHelpArticle, AuditGroupKey } from './utils/flowpilot.ts';
 
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:4000' : '');
 const PUBLIC_API_URL = API || (typeof window !== 'undefined' ? window.location.origin : '');
@@ -870,8 +871,10 @@ function App() {
 
   // Audit Trail Explorer state
   const [auditSearch, setAuditSearch] = useState('');
-  const [auditGroupFilter, setAuditGroupFilter] = useState<'all' | 'inquiries' | 'approvals' | 'dispatch' | 'governance' | 'collaboration'>('all');
+  const [auditGroupFilter, setAuditGroupFilter] = useState<AuditGroupKey>('all');
   const [auditRoleFilter, setAuditRoleFilter] = useState<string>('all');
+  const [auditFromDate, setAuditFromDate] = useState('');
+  const [auditToDate, setAuditToDate] = useState('');
 
   // Draft editing & AI regenerate state
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
@@ -3153,45 +3156,25 @@ function App() {
   }
 
   // Filtered Audit Logs & CSV Export
-  const filteredAuditLogs = useMemo(() => {
-    const groupMatchers: Record<string, (t: string) => boolean> = {
-      inquiries: (t) => t === 'inquiry_created',
-      approvals: (t) => t.includes('draft_') || t === 'bulk_approved',
-      dispatch: (t) => t.includes('send') || t.includes('sent') || t.includes('alert_'),
-      governance: (t) =>
-        t.startsWith('rules_') ||
-        t.startsWith('alerts_') ||
-        t.startsWith('webhook_') ||
-        t.startsWith('template_') ||
-        t.startsWith('sla_') ||
-        t.startsWith('contact_') ||
-        t.startsWith('user_'),
-      collaboration: (t) => t.includes('assign') || t.includes('note') || t.includes('archive') || t.includes('restore'),
-    };
-
-    return auditLogs.filter((log) => {
-      if (auditGroupFilter !== 'all') {
-        const matchFn = groupMatchers[auditGroupFilter];
-        if (matchFn && !matchFn(log.type)) return false;
-      }
-      if (auditRoleFilter !== 'all') {
-        const actorRole = String(log.detail?.role || '').toLowerCase();
-        if (actorRole !== auditRoleFilter) return false;
-      }
-      if (auditSearch.trim()) {
-        const q = auditSearch.toLowerCase().trim();
-        const hay = `${log.type} ${log.entityId} ${JSON.stringify(log.detail)}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [auditLogs, auditGroupFilter, auditRoleFilter, auditSearch]);
+  const filteredAuditLogs = useMemo(
+    () =>
+      filterAuditLogsList(auditLogs, {
+        group: auditGroupFilter,
+        role: auditRoleFilter,
+        query: auditSearch,
+        fromDate: auditFromDate,
+        toDate: auditToDate,
+      }),
+    [auditLogs, auditGroupFilter, auditRoleFilter, auditSearch, auditFromDate, auditToDate],
+  );
 
   function handleExportAuditCSV() {
     if (filteredAuditLogs.length === 0) return;
     const params = new URLSearchParams();
     if (auditRoleFilter !== 'all') params.set('role', auditRoleFilter);
     if (auditSearch.trim()) params.set('q', auditSearch.trim());
+    if (auditFromDate) params.set('from', auditFromDate);
+    if (auditToDate) params.set('to', auditToDate);
     const qs = params.toString();
     void downloadCsvFromEndpoint(
       `/api/export/audit.csv${qs ? `?${qs}` : ''}`,
@@ -4794,7 +4777,7 @@ function App() {
 
                 <div className="chip-group">
                   <span className="chip-label">Actor Role:</span>
-                  {['all', 'supervisor', 'agent', 'auditor'].map((role) => (
+                  {['all', 'admin', 'manager', 'employee', 'auditor', 'system'].map((role) => (
                     <button
                       key={role}
                       type="button"
@@ -4804,6 +4787,37 @@ function App() {
                       {role}
                     </button>
                   ))}
+                </div>
+
+                <div className="chip-group audit-date-range">
+                  <span className="chip-label">Date Range:</span>
+                  <input
+                    type="date"
+                    aria-label="Audit start date"
+                    className="audit-date-input"
+                    value={auditFromDate}
+                    onChange={(e) => setAuditFromDate(e.target.value)}
+                  />
+                  <span className="chip-label">to</span>
+                  <input
+                    type="date"
+                    aria-label="Audit end date"
+                    className="audit-date-input"
+                    value={auditToDate}
+                    onChange={(e) => setAuditToDate(e.target.value)}
+                  />
+                  {(auditFromDate || auditToDate) && (
+                    <button
+                      type="button"
+                      className="chip"
+                      onClick={() => {
+                        setAuditFromDate('');
+                        setAuditToDate('');
+                      }}
+                    >
+                      Clear Dates
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

@@ -862,10 +862,21 @@ function buildCsvDocument(headers, rows) {
   return `${lines.join('\r\n')}\r\n`;
 }
 
+function parseAuditBoundaryMs(raw, isEnd = false) {
+  const s = String(raw || '').trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return Date.parse(`${s}T${isEnd ? '23:59:59.999Z' : '00:00:00.000Z'}`);
+  }
+  return Date.parse(s);
+}
+
 function filterAuditEntries(entries, query = {}) {
   const typeFilter = typeof query.type === 'string' ? query.type.trim().toLowerCase() : '';
   const roleFilter = typeof query.role === 'string' ? query.role.trim().toLowerCase() : '';
   const q = typeof query.q === 'string' ? query.q.trim().toLowerCase() : '';
+  const fromMs = parseAuditBoundaryMs(query.from, false);
+  const toMs = parseAuditBoundaryMs(query.to, true);
 
   return (entries || []).filter((entry) => {
     if (typeFilter && typeFilter !== 'all' && !entry.type.toLowerCase().includes(typeFilter)) return false;
@@ -873,6 +884,10 @@ function filterAuditEntries(entries, query = {}) {
       const entryRole = String(entry.detail?.role || '').toLowerCase();
       if (entryRole !== roleFilter) return false;
     }
+    const atMs = Date.parse(entry.at);
+    if (Number.isFinite(fromMs) && (!Number.isFinite(atMs) || atMs < fromMs)) return false;
+    if (Number.isFinite(toMs) && (!Number.isFinite(atMs) || atMs > toMs)) return false;
+
     if (q) {
       const haystack = `${entry.type} ${entry.entityId} ${JSON.stringify(entry.detail || {})}`.toLowerCase();
       if (!haystack.includes(q)) return false;

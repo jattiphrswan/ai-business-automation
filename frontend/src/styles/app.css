@@ -53,7 +53,10 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-button, input, textarea, select {
+button,
+input,
+textarea,
+select {
   font-family: inherit;
 }
 
@@ -370,9 +373,20 @@ button, input, textarea, select {
 }
 
 @keyframes pulse {
-  0% { transform: scale(0.95); opacity: 0.8; }
-  50% { transform: scale(1.15); opacity: 1; }
-  100% { transform: scale(0.95); opacity: 0.8; }
+  0% {
+    transform: scale(0.95);
+    opacity: 0.8;
+  }
+
+  50% {
+    transform: scale(1.15);
+    opacity: 1;
+  }
+
+  100% {
+    transform: scale(0.95);
+    opacity: 0.8;
+  }
 }
 
 /* Alert Banner */
@@ -446,10 +460,25 @@ button, input, textarea, select {
   justify-content: center;
 }
 
-.metric-icon.blue { background-color: #eff6ff; color: #2563eb; }
-.metric-icon.amber { background-color: #fffbeb; color: #d97706; }
-.metric-icon.green { background-color: #ecfdf5; color: #059669; }
-.metric-icon.purple { background-color: #f5f3ff; color: #7c3aed; }
+.metric-icon.blue {
+  background-color: #eff6ff;
+  color: #2563eb;
+}
+
+.metric-icon.amber {
+  background-color: #fffbeb;
+  color: #d97706;
+}
+
+.metric-icon.green {
+  background-color: #ecfdf5;
+  color: #059669;
+}
+
+.metric-icon.purple {
+  background-color: #f5f3ff;
+  color: #7c3aed;
+}
 
 .metric-data .label {
   font-size: 0.8rem;
@@ -1368,10 +1397,21 @@ button, input, textarea, select {
   line-height: 1.4;
 }
 
-.text-amber { color: #f59e0b; }
-.text-danger { color: #ef4444; }
-.text-primary { color: #4f46e5; }
-.text-success { color: #10b981; }
+.text-amber {
+  color: #f59e0b;
+}
+
+.text-danger {
+  color: #ef4444;
+}
+
+.text-primary {
+  color: #4f46e5;
+}
+
+.text-success {
+  color: #10b981;
+}
 
 .analytics-charts-grid {
   display: grid;
@@ -1422,11 +1462,25 @@ button, input, textarea, select {
   transition: width 0.4s ease;
 }
 
-.bar-fill.cat-billing { background-color: #f59e0b; }
-.bar-fill.cat-sales { background-color: #3b82f6; }
-.bar-fill.cat-support { background-color: #ef4444; }
-.bar-fill.cat-account { background-color: #8b5cf6; }
-.bar-fill.cat-general { background-color: #10b981; }
+.bar-fill.cat-billing {
+  background-color: #f59e0b;
+}
+
+.bar-fill.cat-sales {
+  background-color: #3b82f6;
+}
+
+.bar-fill.cat-support {
+  background-color: #ef4444;
+}
+
+.bar-fill.cat-account {
+  background-color: #8b5cf6;
+}
+
+.bar-fill.cat-general {
+  background-color: #10b981;
+}
 
 /* Audit Timeline */
 .audit-timeline {
@@ -1771,13 +1825,25 @@ button, input, textarea, select {
 }
 
 @keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
 }
 
 @keyframes scaleUp {
-  from { transform: scale(0.96); opacity: 0; }
-  to { transform: scale(1); opacity: 1; }
+  from {
+    transform: scale(0.96);
+    opacity: 0;
+  }
+
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
 }
 
 /* Footer */
@@ -1793,7 +1859,9 @@ button, input, textarea, select {
 }
 
 @keyframes spin {
-  100% { transform: rotate(360deg); }
+  100% {
+    transform: rotate(360deg);
+  }
 }
 
 /* Rules & SLA Manager */
@@ -2029,7 +2097,7 @@ button, input, textarea, select {
   min-width: 0;
 }
 
-.inquiry-title-row > div {
+.inquiry-title-row>div {
   min-width: 0;
 }
 
@@ -2425,7 +2493,7 @@ button, input, textarea, select {
   overflow-wrap: anywhere;
 }
 
-.sla-watch-meta > span {
+.sla-watch-meta>span {
   font-size: 0.8rem;
   color: var(--text-muted);
   overflow-wrap: anywhere;
@@ -3751,20 +3819,40 @@ button, input, textarea, select {
   cursor: pointer;
 }
 
+.audit-date-range {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.audit-date-input {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.78rem;
+  background: #ffffff;
+  color: var(--text-primary);
+}
+
 /* Responsive Media Queries */
 @media (max-width: 1180px) {
   .content-columns {
     grid-template-columns: 1fr;
   }
+
   .metrics-grid {
     grid-template-columns: repeat(2, 1fr);
   }
+
   .analytics-kpi-row {
     grid-template-columns: repeat(2, 1fr);
   }
+
   .analytics-charts-grid {
     grid-template-columns: 1fr;
   }
+
   .rules-grid,
   .webhook-grid,
   .portal-grid {
@@ -3836,7 +3924,7 @@ button, input, textarea, select {
     flex-wrap: wrap;
   }
 
-  .decision-actions > button {
+  .decision-actions>button {
     flex: 1 1 140px;
     justify-content: center;
   }

@@ -775,3 +775,76 @@ export function computeChecklistProgress(
   const completed = list.filter((item) => Boolean(item?.done)).length;
   return { total, completed, pct: Math.round((completed / total) * 100) };
 }
+
+export interface AuditEntryLike {
+  id: string;
+  type: string;
+  entityId: string;
+  detail?: Record<string, any>;
+  at: string;
+}
+
+export type AuditGroupKey = 'all' | 'inquiries' | 'approvals' | 'dispatch' | 'governance' | 'collaboration';
+
+export function filterAuditLogsList<T extends AuditEntryLike>(
+  logs: T[],
+  opts: {
+    group?: AuditGroupKey;
+    role?: string;
+    query?: string;
+    fromDate?: string;
+    toDate?: string;
+  },
+): T[] {
+  const groupMatchers: Record<Exclude<AuditGroupKey, 'all'>, (t: string) => boolean> = {
+    inquiries: (t) => t === 'inquiry_created' || t === 'customer_reply_received' || t === 'ticket_rated',
+    approvals: (t) => t.includes('draft_') || t === 'bulk_approved' || t === 'inquiry_approved' || t === 'inquiry_rejected',
+    dispatch: (t) => t.includes('send') || t.includes('sent') || t.includes('alert_') || t.includes('dispatched'),
+    governance: (t) =>
+      t.startsWith('rules_') ||
+      t.startsWith('alerts_') ||
+      t.startsWith('webhook_') ||
+      t.startsWith('outbound_webhook_') ||
+      t.startsWith('template_') ||
+      t.startsWith('knowledge_') ||
+      t.startsWith('playbook_') ||
+      t.startsWith('macro_') ||
+      t.startsWith('sla_') ||
+      t.startsWith('contact_') ||
+      t.startsWith('user_'),
+    collaboration: (t) =>
+      t.includes('assign') ||
+      t.includes('note') ||
+      t.includes('archive') ||
+      t.includes('restore') ||
+      t.includes('snooze') ||
+      t.includes('triaged') ||
+      t.includes('checklist') ||
+      t.includes('tags_updated'),
+  };
+
+  const fromMs = opts.fromDate ? Date.parse(`${opts.fromDate.trim()}T00:00:00.000Z`) : NaN;
+  const toMs = opts.toDate ? Date.parse(`${opts.toDate.trim()}T23:59:59.999Z`) : NaN;
+  const roleLower = String(opts.role || 'all').trim().toLowerCase();
+  const qLower = String(opts.query || '').trim().toLowerCase();
+
+  return (logs || []).filter((log) => {
+    if (opts.group && opts.group !== 'all') {
+      const matchFn = groupMatchers[opts.group];
+      if (matchFn && !matchFn(log.type)) return false;
+    }
+    if (roleLower && roleLower !== 'all') {
+      const actorRole = String(log.detail?.role || '').toLowerCase();
+      if (actorRole !== roleLower) return false;
+    }
+    const atMs = Date.parse(log.at);
+    if (Number.isFinite(fromMs) && (!Number.isFinite(atMs) || atMs < fromMs)) return false;
+    if (Number.isFinite(toMs) && (!Number.isFinite(atMs) || atMs > toMs)) return false;
+
+    if (qLower) {
+      const hay = `${log.type} ${log.entityId} ${JSON.stringify(log.detail || {})}`.toLowerCase();
+      if (!hay.includes(qLower)) return false;
+    }
+    return true;
+  });
+}

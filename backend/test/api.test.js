@@ -2171,4 +2171,22 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(deleted.status, 200);
     assert.equal(deleted.data.checklist.length, 0);
   });
+
+  it('filters audit trail JSON and CSV compliance exports by inclusive from/to date range', async () => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const futureRes = await api(`/api/audit?from=2099-01-01&to=2099-01-02`, 'GET', auth(auditorToken));
+    assert.equal(futureRes.status, 200);
+    assert.equal(futureRes.data.length, 0);
+
+    const todayRes = await api(`/api/audit?from=${todayIso}&to=${todayIso}`, 'GET', auth(auditorToken));
+    assert.equal(todayRes.status, 200);
+    assert.ok(todayRes.data.length >= 1);
+
+    const csvRes = await fetch(`${BASE}/api/export/audit.csv?from=${todayIso}&to=${todayIso}`, {
+      headers: auth(auditorToken),
+    });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /^ID,Timestamp,Event Type,/);
+  });
 });

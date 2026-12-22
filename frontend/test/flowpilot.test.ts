@@ -21,6 +21,7 @@ import {
   formatAuditEventSummary,
   filterPublicHelpArticles,
   computeChecklistProgress,
+  filterAuditLogsList,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -408,6 +409,22 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.deepEqual(
       computeChecklistProgress([{ done: true }, { done: false }, { done: true }]),
       { total: 3, completed: 2, pct: 67 },
+    );
+  });
+
+  it('filters audit trail entries by group, role, query, and inclusive date range', () => {
+    const entries = [
+      { id: '1', type: 'ticket_triaged', entityId: 'e1', detail: { role: 'manager', actor: 'Ops' }, at: '2026-12-10T10:00:00.000Z' },
+      { id: '2', type: 'rules_updated', entityId: 'e2', detail: { role: 'admin', actor: 'SysAdmin' }, at: '2026-12-20T15:30:00.000Z' },
+      { id: '3', type: 'checklist_item_added', entityId: 'e3', detail: { role: 'employee', actor: 'Sarah' }, at: '2026-12-22T23:50:00.000Z' },
+    ];
+    assert.deepEqual(
+      filterAuditLogsList(entries, { fromDate: '2026-12-15', toDate: '2026-12-21' }).map((e) => e.id),
+      ['2'],
+    );
+    assert.deepEqual(
+      filterAuditLogsList(entries, { group: 'collaboration', role: 'employee' }).map((e) => e.id),
+      ['3'],
     );
   });
 });
