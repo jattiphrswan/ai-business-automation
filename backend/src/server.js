@@ -1546,12 +1546,28 @@ app.get('/api/export/inquiries.csv', wrap(async (req, res) => {
   const { store, user } = auth;
   const includeArchived = String(req.query?.includeArchived || '').toLowerCase() === 'true';
   const statusFilter = typeof req.query?.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+  const categoryFilter = typeof req.query?.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+  const ownerFilter = typeof req.query?.owner === 'string' ? req.query.owner.trim() : '';
+  const tagFilter = typeof req.query?.tag === 'string' ? req.query.tag.trim().toLowerCase().replace(/^#+/, '') : '';
   const q = typeof req.query?.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
   const rows = store.inquiries.filter((item) => {
     if (!canAccessInquiry(user, item)) return false;
     if (!includeArchived && item.archivedAt) return false;
     if (statusFilter && statusFilter !== 'all' && item.status.toLowerCase() !== statusFilter) return false;
+    if (categoryFilter && categoryFilter !== 'all' && (item.classification?.category || 'general').toLowerCase() !== categoryFilter) {
+      return false;
+    }
+    if (ownerFilter && ownerFilter !== 'all') {
+      if (ownerFilter === 'unassigned') {
+        if (item.assignee) return false;
+      } else if ((item.assignee || '').toLowerCase() !== ownerFilter.toLowerCase()) {
+        return false;
+      }
+    }
+    if (tagFilter && tagFilter !== 'all' && !(item.tags || []).some((t) => t.toLowerCase() === tagFilter)) {
+      return false;
+    }
     if (q) {
       const hay = `${item.name} ${item.email} ${item.subject} ${item.assignee || ''} ${item.classification?.category || ''} ${(item.tags || []).join(' ')}`.toLowerCase();
       if (!hay.includes(q)) return false;
@@ -3003,6 +3019,46 @@ app.get('/api/inquiries/:id/activity', wrap(async (req, res) => {
     .slice(0, 80);
 
   res.json({ inquiryId: inquiry.id, events });
+}));
+
+// Structured Case Briefing JSON Snapshot (RBAC-scoped)
+app.get('/api/inquiries/:id/summary.json', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+
+  res.json({
+    exportedAt: new Date().toISOString(),
+    exportedBy: user.name,
+    inquiry: {
+      id: inquiry.id,
+      refId: inquiry.id.slice(0, 8),
+      name: inquiry.name,
+      email: inquiry.email,
+      subject: inquiry.subject,
+      channel: inquiry.channel || 'web_form',
+      status: inquiry.status,
+      assignee: inquiry.assignee || 'Unassigned',
+      classification: inquiry.classification,
+      slaTargetHours: inquiry.slaTargetHours ?? null,
+      slaDeadline: inquiry.slaDeadline || null,
+      tags: inquiry.tags || [],
+      checklist: inquiry.checklist || [],
+      snooze: inquiry.snooze || null,
+      csat: inquiry.csat || null,
+      notes: inquiry.notes || [],
+      thread: inquiry.thread || [],
+      draft: inquiry.draft,
+      createdAt: inquiry.createdAt,
+      updatedAt: inquiry.updatedAt,
+    },
+  });
 }));
 
 function applyTriageUpdate(store, inquiry, { category, priority }, now = new Date().toISOString()) {

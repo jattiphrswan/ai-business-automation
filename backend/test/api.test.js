@@ -2233,4 +2233,35 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(jordan.metrics.totalTickets, 1);
     assert.equal(jordan.metrics.openTickets, 1);
   });
+
+  it('filters CSV exports by category, owner, and tag and serves RBAC-scoped JSON ticket briefings', async () => {
+    const billingT = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Briefing Client',
+      email: 'briefing@example.com',
+      subject: 'Invoice VAT refund tax receipt needed',
+      message: 'Please provide an updated VAT invoice and refund receipt.',
+      channel: 'email',
+    });
+    assert.equal(billingT.status, 201);
+    assert.equal(billingT.data.assignee, 'Sarah Chen (Billing)');
+    await api(`/api/inquiries/${billingT.data.id}/tags`, 'PATCH', auth(sarahToken), { tags: ['vat-audit'] });
+
+    const filteredCsv = await fetch(
+      `${BASE}/api/export/inquiries.csv?category=billing&tag=vat-audit&owner=${encodeURIComponent('Sarah Chen (Billing)')}`,
+      { headers: auth(managerToken) },
+    );
+    assert.equal(filteredCsv.status, 200);
+    const csvBody = await filteredCsv.text();
+    assert.match(csvBody, /Invoice VAT refund tax receipt needed/);
+    assert.equal(csvBody.trim().split(/\r?\n/).length, 2);
+
+    // JSON case summary respects ticket RBAC isolation
+    const marcusDeny = await api(`/api/inquiries/${billingT.data.id}/summary.json`, 'GET', auth(marcusToken));
+    assert.equal(marcusDeny.status, 403);
+
+    const summary = await api(`/api/inquiries/${billingT.data.id}/summary.json`, 'GET', auth(sarahToken));
+    assert.equal(summary.status, 200);
+    assert.equal(summary.data.inquiry.id, billingT.data.id);
+    assert.deepEqual(summary.data.inquiry.tags, ['vat-audit']);
+  });
 });

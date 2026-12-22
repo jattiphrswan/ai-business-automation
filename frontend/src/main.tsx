@@ -78,6 +78,7 @@ import {
   computeChecklistProgress,
   filterAuditLogsList,
   computeContactHealthSummary,
+  buildTicketBriefingMarkdown,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView, PublicHelpArticle, AuditGroupKey } from './utils/flowpilot.ts';
 
@@ -3184,12 +3185,25 @@ function App() {
     const params = new URLSearchParams();
     if (activeTab === 'archived') params.set('includeArchived', 'true');
     if (selectedStatus !== 'all') params.set('status', selectedStatus);
+    if (selectedCategory !== 'all') params.set('category', selectedCategory);
+    if (selectedOwner !== 'all') params.set('owner', selectedOwner);
+    if (selectedTag !== 'all') params.set('tag', selectedTag);
     if (searchQuery.trim()) params.set('q', searchQuery.trim());
     const qs = params.toString();
     void downloadCsvFromEndpoint(
       `/api/export/inquiries.csv${qs ? `?${qs}` : ''}`,
       `flowpilot_inquiries_${new Date().toISOString().slice(0, 10)}.csv`,
     );
+  }
+
+  async function handleCopyTicketBriefing(item: Inquiry) {
+    const md = buildTicketBriefingMarkdown(item, rules);
+    try {
+      await navigator.clipboard.writeText(md);
+      setFeedback({ text: `Copied case briefing for #${item.id.slice(0, 8)} to clipboard.`, type: 'success' });
+    } catch {
+      setFeedback({ text: `Prepared case briefing for #${item.id.slice(0, 8)}.`, type: 'success' });
+    }
   }
 
   // Filtered Audit Logs & CSV Export
@@ -8393,6 +8407,14 @@ function App() {
                                         <span>{loadingActivityId === item.id ? 'Syncing...' : 'Refresh'}</span>
                                       </button>
                                     )}
+                                    <button
+                                      type="button"
+                                      className="btn-secondary"
+                                      onClick={() => void handleCopyTicketBriefing(item)}
+                                    >
+                                      <Copy size={12} />
+                                      <span>Copy Briefing</span>
+                                    </button>
                                   </div>
                                   {activityOpenByTicket[item.id] && (
                                     <div className="ticket-activity-list">

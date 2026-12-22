@@ -904,3 +904,34 @@ export function computeContactHealthSummary(
     lastTicketAt,
   };
 }
+
+export function buildTicketBriefingMarkdown(
+  item: FlowInquiry & { draft?: string; checklist?: { text: string; done?: boolean }[] },
+  rules: FlowRules,
+  nowMs = Date.now(),
+): string {
+  const sla = computeSlaBadge(item, rules, nowMs);
+  const prog = computeChecklistProgress(item.checklist);
+  const tagsLine = item.tags?.length ? item.tags.map((t) => `#${t}`).join(', ') : 'None';
+  const checklistLines =
+    item.checklist && item.checklist.length > 0
+      ? item.checklist.map((c) => `- [${c.done ? 'x' : ' '}] ${c.text}`).join('\n')
+      : '- No verification steps logged';
+
+  return [
+    `# Ticket #${item.id.slice(0, 8)} — ${item.subject}`,
+    `- **Customer:** ${item.name} (${item.email})`,
+    `- **Channel:** ${item.channel || 'web_form'} · **Status:** ${item.status}`,
+    `- **Category / Priority:** ${item.classification.category} · ${item.classification.priority}`,
+    `- **Owner:** ${item.assignee || 'Unassigned'} · **SLA:** ${sla.label}`,
+    `- **Tags:** ${tagsLine}`,
+    ...(prog.total > 0 ? [`- **Checklist:** ${prog.completed}/${prog.total} done (${prog.pct}%)`] : []),
+    '',
+    '## Latest Customer Message',
+    item.message,
+    '',
+    '## Verification Checklist',
+    checklistLines,
+    ...(item.draft ? ['', '## Current Reply Draft', item.draft] : []),
+  ].join('\n');
+}

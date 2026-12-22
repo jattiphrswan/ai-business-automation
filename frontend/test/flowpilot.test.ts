@@ -23,6 +23,7 @@ import {
   computeChecklistProgress,
   filterAuditLogsList,
   computeContactHealthSummary,
+  buildTicketBriefingMarkdown,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -435,5 +436,22 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.equal(adaHealth.openTickets, 1);
     assert.equal(adaHealth.breachedTickets, 1);
     assert.equal(adaHealth.avgCsat, null);
+  });
+
+  it('builds complete Markdown case briefing snapshots per ticket', () => {
+    const md = buildTicketBriefingMarkdown(
+      {
+        ...sampleInquiries[0],
+        tags: ['vip-escalation'],
+        checklist: [{ text: 'Confirm contract SLA', done: true }],
+        draft: 'Hi Ada, we are preparing your quote.',
+      },
+      rules,
+      baseNow,
+    );
+    assert.match(md, /# Ticket #abcdef12 — Enterprise SLA Quote/);
+    assert.match(md, /#vip-escalation/);
+    assert.match(md, /- \[x\] Confirm contract SLA/);
+    assert.match(md, /## Current Reply Draft/);
   });
 });
