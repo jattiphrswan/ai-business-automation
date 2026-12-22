@@ -848,3 +848,59 @@ export function filterAuditLogsList<T extends AuditEntryLike>(
     return true;
   });
 }
+
+export interface ContactHealthSummary {
+  totalTickets: number;
+  openTickets: number;
+  breachedTickets: number;
+  csatCount: number;
+  avgCsat: number | null;
+  lastTicketAt: string | null;
+}
+
+export function computeContactHealthSummary(
+  email: string,
+  inquiries: FlowInquiry[],
+  rules: FlowRules,
+  nowMs = Date.now(),
+): ContactHealthSummary {
+  const emailLower = String(email || '').trim().toLowerCase();
+  if (!emailLower) {
+    return { totalTickets: 0, openTickets: 0, breachedTickets: 0, csatCount: 0, avgCsat: null, lastTicketAt: null };
+  }
+  const matched = (inquiries || []).filter((inq) => inq.email.trim().toLowerCase() === emailLower);
+  let openTickets = 0;
+  let breachedTickets = 0;
+  let csatCount = 0;
+  let csatSum = 0;
+  let lastMs = 0;
+  let lastTicketAt: string | null = null;
+
+  for (const inq of matched) {
+    const isOpen = !inq.archivedAt && inq.status !== 'sent' && inq.status !== 'rejected';
+    if (isOpen) {
+      openTickets++;
+      if (computeSlaBadge(inq, rules, nowMs).state === 'breached') {
+        breachedTickets++;
+      }
+    }
+    if (typeof inq.csat?.rating === 'number' && inq.csat.rating >= 1 && inq.csat.rating <= 5) {
+      csatCount++;
+      csatSum += inq.csat.rating;
+    }
+    const ts = Date.parse(inq.createdAt);
+    if (Number.isFinite(ts) && ts > lastMs) {
+      lastMs = ts;
+      lastTicketAt = inq.createdAt;
+    }
+  }
+
+  return {
+    totalTickets: matched.length,
+    openTickets,
+    breachedTickets,
+    csatCount,
+    avgCsat: csatCount > 0 ? Number((csatSum / csatCount).toFixed(2)) : null,
+    lastTicketAt,
+  };
+}

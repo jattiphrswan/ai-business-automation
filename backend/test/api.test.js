@@ -2189,4 +2189,48 @@ describe('FlowPilot Backend Integration Suite', () => {
     const csvText = await csvRes.text();
     assert.match(csvText, /^ID,Timestamp,Event Type,/);
   });
+
+  it('creates CRM contacts proactively, rejects duplicates (409), and returns live health metrics', async () => {
+    // Employee without editContacts is blocked cleanly
+    const empDeny = await api('/api/contacts', 'POST', auth(sarahToken), {
+      name: 'Blocked CRM Contact',
+      email: 'blocked.crm@example.com',
+      tier: 'vip',
+    });
+    assert.equal(empDeny.status, 403);
+
+    const created = await api('/api/contacts', 'POST', auth(managerToken), {
+      name: 'Jordan Mercer',
+      email: 'jordan.mercer@enterprise-crm.io',
+      tier: 'vip',
+      company: 'Mercer Robotics',
+      notes: 'Key enterprise sponsor',
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.tier, 'vip');
+    assert.equal(created.data.metrics.totalTickets, 0);
+
+    // Duplicate email rejected with 409
+    const dup = await api('/api/contacts', 'POST', auth(managerToken), {
+      name: 'Jordan Duplicate',
+      email: 'JORDAN.MERCER@enterprise-crm.io',
+      tier: 'standard',
+    });
+    assert.equal(dup.status, 409);
+
+    // Creating a ticket for this contact reflects live metrics on GET /api/contacts
+    await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Jordan Mercer',
+      email: 'jordan.mercer@enterprise-crm.io',
+      subject: 'VIP onboarding SLA check',
+      message: 'Confirming our dedicated multi-region onboarding timeline.',
+    });
+
+    const listRes = await api('/api/contacts', 'GET', auth(managerToken));
+    assert.equal(listRes.status, 200);
+    const jordan = listRes.data.find((c) => c.id === created.data.id);
+    assert.ok(jordan);
+    assert.equal(jordan.metrics.totalTickets, 1);
+    assert.equal(jordan.metrics.openTickets, 1);
+  });
 });

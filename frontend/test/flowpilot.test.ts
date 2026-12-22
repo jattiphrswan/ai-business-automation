@@ -22,6 +22,7 @@ import {
   filterPublicHelpArticles,
   computeChecklistProgress,
   filterAuditLogsList,
+  computeContactHealthSummary,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -426,5 +427,13 @@ describe('FlowPilot Frontend Utilities Suite', () => {
       filterAuditLogsList(entries, { group: 'collaboration', role: 'employee' }).map((e) => e.id),
       ['3'],
     );
+  });
+
+  it('computes CRM contact health summary across open, breached, and CSAT metrics', () => {
+    const adaHealth = computeContactHealthSummary('ada@analytical.io', sampleInquiries, rules, baseNow);
+    assert.equal(adaHealth.totalTickets, 1);
+    assert.equal(adaHealth.openTickets, 1);
+    assert.equal(adaHealth.breachedTickets, 1);
+    assert.equal(adaHealth.avgCsat, null);
   });
 });

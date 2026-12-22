@@ -77,6 +77,7 @@ import {
   filterPublicHelpArticles,
   computeChecklistProgress,
   filterAuditLogsList,
+  computeContactHealthSummary,
 } from './utils/flowpilot.ts';
 import type { QuickViewKey, CommandPaletteItem, OperationsDigestSnapshot, SavedInboxView, PublicHelpArticle, AuditGroupKey } from './utils/flowpilot.ts';
 
@@ -868,6 +869,20 @@ function App() {
     notes: '',
   });
   const [savingContact, setSavingContact] = useState(false);
+  const [creatingContact, setCreatingContact] = useState(false);
+  const [newContactForm, setNewContactForm] = useState<{
+    name: string;
+    email: string;
+    tier: ContactTier;
+    company: string;
+    notes: string;
+  }>({
+    name: '',
+    email: '',
+    tier: 'standard',
+    company: '',
+    notes: '',
+  });
 
   // Audit Trail Explorer state
   const [auditSearch, setAuditSearch] = useState('');
@@ -2441,6 +2456,28 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingContact(false);
+    }
+  }
+
+  async function handleCreateContact(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hasPerm('editContacts')) return;
+    setCreatingContact(true);
+    try {
+      const res = await fetch(`${API}/api/contacts`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify(newContactForm),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not create CRM contact.');
+      setNewContactForm({ name: '', email: '', tier: 'standard', company: '', notes: '' });
+      setFeedback({ text: `Added ${data.name} to CRM directory.`, type: 'success' });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setCreatingContact(false);
     }
   }
 
@@ -4231,7 +4268,72 @@ function App() {
                 <h2>CRM Customer Directory</h2>
                 <p>Manage customer tiers (VIP tickets auto-escalate to high priority), companies, and notes.</p>
               </div>
+              <span className="rule-value-pill">{contacts.length} Accounts</span>
             </div>
+
+            {hasPerm('editContacts') && (
+              <form onSubmit={handleCreateContact} className="create-user-panel" style={{ marginBottom: 16 }}>
+                <h3>Add CRM Customer Account</h3>
+                <div className="create-user-grid">
+                  <div className="form-group">
+                    <label htmlFor="new-crm-name">Customer Name</label>
+                    <input
+                      id="new-crm-name"
+                      required
+                      minLength={2}
+                      placeholder="Jordan Mercer"
+                      value={newContactForm.name}
+                      onChange={(e) => setNewContactForm({ ...newContactForm, name: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="new-crm-email">Work Email</label>
+                    <input
+                      id="new-crm-email"
+                      type="email"
+                      required
+                      placeholder="jordan@enterprise.co"
+                      value={newContactForm.email}
+                      onChange={(e) => setNewContactForm({ ...newContactForm, email: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="new-crm-tier">Account Tier</label>
+                    <select
+                      id="new-crm-tier"
+                      value={newContactForm.tier}
+                      onChange={(e) => setNewContactForm({ ...newContactForm, tier: e.target.value as ContactTier })}
+                    >
+                      <option value="standard">Standard</option>
+                      <option value="enterprise">Enterprise</option>
+                      <option value="vip">VIP (Auto-Escalate)</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label htmlFor="new-crm-company">Company (optional)</label>
+                    <input
+                      id="new-crm-company"
+                      placeholder="Enterprise Corp"
+                      value={newContactForm.company}
+                      onChange={(e) => setNewContactForm({ ...newContactForm, company: e.target.value })}
+                    />
+                  </div>
+                </div>
+                <div className="form-group" style={{ marginTop: 8 }}>
+                  <label htmlFor="new-crm-notes">Account Notes (optional)</label>
+                  <input
+                    id="new-crm-notes"
+                    placeholder="Key stakeholder, onboarding plan, or SLA notes..."
+                    value={newContactForm.notes}
+                    onChange={(e) => setNewContactForm({ ...newContactForm, notes: e.target.value })}
+                  />
+                </div>
+                <button type="submit" className="btn-primary rules-save-btn" disabled={creatingContact}>
+                  <UserPlus size={14} />
+                  <span>{creatingContact ? 'Adding...' : 'Add Customer Account'}</span>
+                </button>
+              </form>
+            )}
 
             <div className="filter-toolbar" style={{ marginBottom: 16 }}>
               <div className="search-box">
@@ -4278,7 +4380,7 @@ function App() {
                   return true;
                 })
                 .map((c) => {
-                  const count = inquiries.filter((inq) => inq.email.toLowerCase() === c.email.toLowerCase()).length;
+                  const health = computeContactHealthSummary(c.email, inquiries, rules);
                   const tier = c.tier || 'standard';
                   const isEditingProfile = editingContactId === c.id;
                   return (
@@ -4296,8 +4398,22 @@ function App() {
                         {c.company && <span className="contact-company">{c.company}</span>}
                         {c.notes && <p className="contact-note-preview">{c.notes}</p>}
                         <div className="contact-meta">
-                          <span>{count} {count === 1 ? 'inquiry' : 'inquiries'}</span>
-                          <span>Added {new Date(c.createdAt).toLocaleDateString()}</span>
+                          <span>
+                            {health.totalTickets} total · {health.openTickets} open
+                          </span>
+                          {health.breachedTickets > 0 && (
+                            <span className="tag priority high">{health.breachedTickets} SLA breached</span>
+                          )}
+                          {health.avgCsat != null && (
+                            <span className={`csat-pill ${health.avgCsat <= 2.5 ? 'low' : 'good'}`}>
+                              ★ {health.avgCsat}/5 ({health.csatCount})
+                            </span>
+                          )}
+                          <span>
+                            {health.lastTicketAt
+                              ? `Last ticket ${new Date(health.lastTicketAt).toLocaleDateString()}`
+                              : `Added ${new Date(c.createdAt).toLocaleDateString()}`}
+                          </span>
                         </div>
                       </div>
 

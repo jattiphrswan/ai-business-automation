@@ -143,6 +143,14 @@ const contactUpdateSchema = z.object({
   notes: z.string().trim().max(500).optional(),
 });
 
+const contactCreateSchema = z.object({
+  name: z.string().trim().min(2, 'Contact name is required').max(120),
+  email: z.string().trim().email('Valid email address is required').max(255),
+  tier: z.enum(['standard', 'enterprise', 'vip']).default('standard'),
+  company: z.string().trim().max(120).optional().default(''),
+  notes: z.string().trim().max(500).optional().default(''),
+});
+
 const rulesSchema = z.object({
   confidenceThreshold: z.number().min(0.5).max(0.99),
   autoApproveLowRisk: z.boolean(),
@@ -1409,7 +1417,73 @@ app.get('/api/contacts', wrap(async (req, res) => {
   const auth = await authenticate(req, res);
   if (!auth) return;
   if (denyIfMissingPerm(auth.user, 'viewContacts', res, 'CRM directory access is restricted for your account.')) return;
-  res.json(auth.store.contacts);
+  const { store } = auth;
+  const enriched = (store.contacts || []).map((contact) => {
+    const emailLower = contact.email.trim().toLowerCase();
+    const matched = (store.inquiries || []).filter((i) => i.email.trim().toLowerCase() === emailLower);
+    const openTickets = matched.filter((i) => !i.archivedAt && i.status !== 'sent' && i.status !== 'rejected').length;
+    const rated = matched.filter((i) => typeof i.csat?.rating === 'number');
+    const avgCsat = rated.length
+      ? Number((rated.reduce((sum, x) => sum + x.csat.rating, 0) / rated.length).toFixed(2))
+      : null;
+    const lastTicketAt = matched.reduce(
+      (latest, item) => (!latest || Date.parse(item.createdAt) > Date.parse(latest) ? item.createdAt : latest),
+      null,
+    );
+    return {
+      ...contact,
+      metrics: {
+        totalTickets: matched.length,
+        openTickets,
+        csatCount: rated.length,
+        avgCsat,
+        lastTicketAt,
+      },
+    };
+  });
+  res.json(enriched);
+}));
+
+app.post('/api/contacts', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'editContacts', res, 'Creating CRM contacts requires edit permission.')) return;
+
+  const parsed = contactCreateSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid contact profile', issues: parsed.error.flatten() });
+  }
+
+  const { store, user } = auth;
+  const emailLower = parsed.data.email.toLowerCase();
+  if ((store.contacts || []).some((c) => c.email.trim().toLowerCase() === emailLower)) {
+    return res.status(409).json({ error: 'A CRM contact with that email already exists.' });
+  }
+
+  const now = new Date().toISOString();
+  const created = {
+    id: crypto.randomUUID(),
+    name: parsed.data.name,
+    email: parsed.data.email,
+    tier: parsed.data.tier,
+    ...(parsed.data.company ? { company: parsed.data.company } : {}),
+    ...(parsed.data.notes ? { notes: parsed.data.notes } : {}),
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.contacts.unshift(created);
+  logAudit(store, 'contact_created', created.id, {
+    email: created.email,
+    tier: created.tier,
+    actor: user.name,
+    role: user.role,
+  });
+  await writeStore(store);
+  broadcastSync('contacts_updated', { actor: user.name });
+  res.status(201).json({
+    ...created,
+    metrics: { totalTickets: 0, openTickets: 0, csatCount: 0, avgCsat: null, lastTicketAt: null },
+  });
 }));
 
 // Update CRM Contact Tier, Company & Notes
