@@ -613,9 +613,17 @@ function countActiveUserSessions(store, userId) {
 }
 
 function formatManagedUser(store, u) {
+  const openTicketCount = (store.inquiries || []).filter(
+    (item) =>
+      !item.archivedAt &&
+      item.status !== 'sent' &&
+      item.status !== 'rejected' &&
+      item.assignee === u.name,
+  ).length;
   return {
     ...sanitizeUser(u),
     activeSessions: countActiveUserSessions(store, u.id),
+    openTicketCount,
   };
 }
 
@@ -743,6 +751,69 @@ app.post('/api/users/:id/revoke-sessions', wrap(async (req, res) => {
   broadcastSync('user_sessions_revoked', { targetUserId: target.id, actor: user.name });
   disconnectUserStreams(target.id);
   res.json({ ...formatManagedUser(store, target), revokedCount });
+}));
+
+app.post('/api/users/:id/reassign-open', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  if (denyIfMissingPerm(auth.user, 'manageUsers', res, 'Admin access is required to hand off operator queues.')) return;
+
+  const { store, user } = auth;
+  const target = (store.users || []).find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: 'Staff user not found' });
+
+  const targetAssignee = typeof req.body?.targetAssignee === 'string' ? req.body.targetAssignee.trim() : '';
+  if (targetAssignee) {
+    const destUser = (store.users || []).find((u) => u.name === targetAssignee);
+    if (destUser && !destUser.active) {
+      return res.status(400).json({ error: 'Cannot transfer open tickets to a suspended user.' });
+    }
+  }
+
+  const now = new Date().toISOString();
+  const ticketIds = [];
+  for (const item of store.inquiries || []) {
+    if (item.archivedAt || item.status === 'sent' || item.status === 'rejected') continue;
+    if (item.assignee !== target.name) continue;
+    if (targetAssignee) {
+      item.assignee = targetAssignee;
+    } else {
+      delete item.assignee;
+    }
+    item.updatedAt = now;
+    ticketIds.push(item.id);
+  }
+
+  if (ticketIds.length > 0) {
+    logAudit(store, 'user_queue_reassigned', target.id, {
+      fromAssignee: target.name,
+      toAssignee: targetAssignee || 'Unassigned',
+      count: ticketIds.length,
+      ticketIds,
+      actor: user.name,
+      role: user.role,
+    });
+    if (targetAssignee) {
+      pushNotification(store, {
+        type: 'ticket_assigned',
+        severity: 'info',
+        title: `Queue handoff: ${ticketIds.length} open ticket(s) assigned`,
+        body: `Transferred from ${target.name} by ${user.name}`,
+        inquiryId: ticketIds[0],
+        assignee: targetAssignee,
+        actor: user.name,
+      });
+    }
+    await writeStore(store);
+    broadcastSync('inquiries_updated', { actor: user.name });
+  }
+
+  res.json({
+    reassignedCount: ticketIds.length,
+    ticketIds,
+    targetAssignee: targetAssignee || 'Unassigned',
+    user: formatManagedUser(store, target),
+  });
 }));
 
 app.post('/api/users/:id/reset-password', wrap(async (req, res) => {
@@ -2464,7 +2535,13 @@ function computeIntakeRoutingDecision({ store, existingTier = 'standard', aiResu
   }
 
   const slaTargetHours = effectivePriority === 'high' ? rules.slaHighPriorityHours : rules.slaNormalPriorityHours;
-  const autoAssignee = pbResult.assignTo || (rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '');
+  let autoAssignee = pbResult.assignTo || (rules.autoRouteByCategory ? (rules.categoryRoutes?.[aiResult.category] || '') : '');
+  if (autoAssignee) {
+    const matchedAssigneeUser = (store.users || []).find((u) => u.name === autoAssignee);
+    if (matchedAssigneeUser && !matchedAssigneeUser.active) {
+      autoAssignee = '';
+    }
+  }
 
   return {
     effectiveTier,

@@ -2271,4 +2271,55 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.ok('avgResolutionHours' in digestRes.data);
     assert.match(digestRes.data.markdownSummary, /Avg Resolution Speed:/);
   });
+
+  it('prevents auto-routing to suspended users and supports Admin open-queue handoff on offboarding', async () => {
+    const t = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Offboard Check',
+      email: 'offboard@example.com',
+      subject: 'Invoice refund before leave',
+      message: 'Please review my billing invoice charge.',
+      channel: 'email',
+    });
+    assert.equal(t.status, 201);
+    assert.equal(t.data.assignee, 'Sarah Chen (Billing)');
+
+    const usersBefore = await api('/api/users', 'GET', auth(adminToken));
+    const sarahRec = usersBefore.data.find((u) => u.email === 'sarah@flowpilot.ai');
+    const marcusRec = usersBefore.data.find((u) => u.email === 'marcus@flowpilot.ai');
+    assert.ok(sarahRec.openTicketCount >= 1);
+
+    // Manager lacks manageUsers -> 403
+    const mgrDeny = await api(`/api/users/${sarahRec.id}/reassign-open`, 'POST', auth(managerToken), {
+      targetAssignee: marcusRec.name,
+    });
+    assert.equal(mgrDeny.status, 403);
+
+    // Suspend Sarah -> incoming billing tickets must no longer auto-route to Sarah
+    const suspRes = await api(`/api/users/${sarahRec.id}/permissions`, 'PATCH', auth(adminToken), {
+      active: false,
+    });
+    assert.equal(suspRes.status, 200);
+
+    const newBillingWhileSuspended = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Suspended Route Check',
+      email: 'suspended-route@example.com',
+      subject: 'Billing invoice question',
+      message: 'Invoice receipt needed while Sarah is suspended.',
+    });
+    assert.equal(newBillingWhileSuspended.status, 201);
+    assert.notEqual(newBillingWhileSuspended.data.assignee, 'Sarah Chen (Billing)');
+
+    // Admin hands off Sarah's open tickets to Marcus cleanly
+    const handoff = await api(`/api/users/${sarahRec.id}/reassign-open`, 'POST', auth(adminToken), {
+      targetAssignee: marcusRec.name,
+    });
+    assert.equal(handoff.status, 200);
+    assert.ok(handoff.data.reassignedCount >= 1);
+    assert.equal(handoff.data.user.openTicketCount, 0);
+
+    // Reactivate Sarah cleanly so rest of workspace state stays clean
+    await api(`/api/users/${sarahRec.id}/permissions`, 'PATCH', auth(adminToken), {
+      active: true,
+    });
+  });
 });

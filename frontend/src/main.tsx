@@ -115,6 +115,7 @@ interface AuthUser {
   active: boolean;
   permissions: Record<PermissionKey, boolean>;
   activeSessions?: number;
+  openTicketCount?: number;
   createdAt?: string;
   lastLoginAt?: string;
 }
@@ -790,6 +791,7 @@ function App() {
   const [managedUsers, setManagedUsers] = useState<AuthUser[]>([]);
   const [creatingUser, setCreatingUser] = useState(false);
   const [savingUserId, setSavingUserId] = useState<string | null>(null);
+  const [reassigningUserId, setReassigningUserId] = useState<string | null>(null);
   const [rebalancingWorkload, setRebalancingWorkload] = useState(false);
   const [mergeSourceByTarget, setMergeSourceByTarget] = useState<Record<string, string>>({});
   const [mergingTargetId, setMergingTargetId] = useState<string | null>(null);
@@ -1443,6 +1445,32 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       setSavingUserId(null);
+    }
+  }
+
+  async function handleReassignUserQueue(userId: string, userName: string, targetAssignee: string) {
+    if (!hasPerm('manageUsers')) return;
+    setReassigningUserId(userId);
+    try {
+      const res = await fetch(`${API}/api/users/${userId}/reassign-open`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({ targetAssignee }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not hand off operator queue.');
+      if (data.user) {
+        setManagedUsers((prev) => prev.map((u) => (u.id === userId ? data.user : u)));
+      }
+      setFeedback({
+        text: `Handed off ${data.reassignedCount ?? 0} open ticket(s) from ${userName} to ${data.targetAssignee || 'Unassigned'}.`,
+        type: 'success',
+      });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setReassigningUserId(null);
     }
   }
 
@@ -7042,11 +7070,36 @@ function App() {
                           {isSelf && <span className="tag category">You</span>}
                         </div>
                         <span className="user-access-sub">
-                          {u.email} · {u.title} · {u.activeSessions ?? 0} active session(s)
+                          {u.email} · {u.title} · {u.activeSessions ?? 0} active session(s) · {u.openTicketCount ?? 0} open ticket(s)
                         </span>
                       </div>
 
                       <div className="user-access-controls">
+                        {(u.openTicketCount ?? 0) > 0 && (
+                          <select
+                            aria-label={`Hand off open tickets from ${u.name}`}
+                            disabled={reassigningUserId === u.id}
+                            value=""
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === '__unassign__') {
+                                void handleReassignUserQueue(u.id, u.name, '');
+                              } else if (val) {
+                                void handleReassignUserQueue(u.id, u.name, val);
+                              }
+                            }}
+                          >
+                            <option value="">Hand Off Queue ({u.openTicketCount})...</option>
+                            <option value="__unassign__">Return to Unassigned</option>
+                            {teamMembers
+                              .filter((m) => m.id !== u.id)
+                              .map((m) => (
+                                <option key={m.id} value={m.name}>
+                                  Transfer to {m.name}
+                                </option>
+                              ))}
+                          </select>
+                        )}
                         <select
                           aria-label={`Position for ${u.name}`}
                           disabled={isSelf || isSavingThis}
