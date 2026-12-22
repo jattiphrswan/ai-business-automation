@@ -491,5 +491,9 @@ describe('FlowPilot Frontend Utilities Suite', () => {
       filterAuditLogsList(logs, { group: 'approvals' }).map((l) => l.id),
       ['1'],
     );
+    assert.equal(
+      formatAuditEventSummary({ type: 'sla_priority_escalated', detail: { overdueHours: 4 } }),
+      'Auto-escalated overdue ticket to HIGH priority (4h overdue)',
+    );
   });
 });

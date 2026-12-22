@@ -262,6 +262,7 @@ interface RulesConfig {
   autoRouteByCategory: boolean;
   autoSlaMonitorEnabled: boolean;
   slaCheckIntervalMinutes: number;
+  autoEscalateBreachedPriority?: boolean;
   enforcePiiGuard?: boolean;
   categoryRoutes: Record<string, string>;
 }
@@ -322,6 +323,7 @@ const DEFAULT_RULES: RulesConfig = {
   autoRouteByCategory: true,
   autoSlaMonitorEnabled: true,
   slaCheckIntervalMinutes: 5,
+  autoEscalateBreachedPriority: false,
   enforcePiiGuard: true,
   categoryRoutes: {
     billing: 'Sarah Chen (Billing)',
@@ -1884,8 +1886,12 @@ function App() {
         : data.breachedCount > 0 && data.alertError
         ? ` Alert warning: ${data.alertError}`
         : '';
+      const escMsg =
+        Number(data.escalatedCount || 0) > 0
+          ? ` Auto-escalated ${data.escalatedCount} ticket(s) to HIGH priority.`
+          : '';
       setFeedback({
-        text: `SLA scan complete: ${data.breachedCount} breached, ${data.atRiskCount} at risk.${alertMsg}`,
+        text: `SLA scan complete: ${data.breachedCount} breached, ${data.atRiskCount} at risk.${escMsg}${alertMsg}`,
         type: data.breachedCount > 0 ? 'error' : 'success',
       });
       await fetchData();
@@ -5256,6 +5262,18 @@ function App() {
                 </div>
 
                 <label className="rule-toggle" style={{ marginTop: 12 }}>
+                  <input
+                    type="checkbox"
+                    disabled={!hasPerm('manageRules')}
+                    checked={Boolean(rulesDraft.autoEscalateBreachedPriority)}
+                    onChange={(e) =>
+                      setRulesDraft({ ...rulesDraft, autoEscalateBreachedPriority: e.target.checked })
+                    }
+                  />
+                  <span>Auto-escalate overdue Normal tickets to HIGH priority &amp; tag #sla-escalated on SLA scan</span>
+                </label>
+
+                <label className="rule-toggle" style={{ marginTop: 10 }}>
                   <input
                     type="checkbox"
                     disabled={!hasPerm('manageRules')}

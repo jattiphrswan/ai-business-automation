@@ -160,6 +160,7 @@ const rulesSchema = z.object({
   autoRouteByCategory: z.boolean().default(true),
   autoSlaMonitorEnabled: z.boolean().default(true),
   slaCheckIntervalMinutes: z.number().int().min(1).max(60).default(5),
+  autoEscalateBreachedPriority: z.boolean().default(false),
   enforcePiiGuard: z.boolean().default(true),
   categoryRoutes: z.record(
     z.enum(['billing', 'sales', 'support', 'account', 'general']),
@@ -2346,6 +2347,55 @@ function computeSlaSnapshot(store) {
   };
 }
 
+function applySlaBreachAutoEscalation(store, snapshot, actor = 'Scheduled SLA Monitor', filterFn = null) {
+  const rules = store.rules || DEFAULT_RULES;
+  if (!rules.autoEscalateBreachedPriority) {
+    return { escalatedCount: 0, escalatedIds: [] };
+  }
+
+  const now = new Date().toISOString();
+  const escalatedIds = [];
+
+  for (const breached of snapshot.breachedInquiries || []) {
+    const inquiry = (store.inquiries || []).find((item) => item.id === breached.id);
+    if (!inquiry || inquiry.archivedAt || inquiry.status === 'sent' || inquiry.status === 'rejected') continue;
+    if (filterFn && !filterFn(inquiry)) continue;
+    if ((inquiry.classification?.priority || 'normal') !== 'normal') continue;
+
+    inquiry.classification = {
+      ...(inquiry.classification || {}),
+      priority: 'high',
+    };
+    const tags = Array.isArray(inquiry.tags) ? [...inquiry.tags] : [];
+    if (!tags.includes('sla-escalated')) {
+      tags.push('sla-escalated');
+    }
+    inquiry.tags = tags.slice(0, 12);
+    inquiry.updatedAt = now;
+    breached.priority = 'high';
+
+    escalatedIds.push(inquiry.id);
+    logAudit(store, 'sla_priority_escalated', inquiry.id, {
+      fromPriority: 'normal',
+      toPriority: 'high',
+      overdueHours: breached.overdueHours,
+      actor,
+      role: actor === 'Scheduled SLA Monitor' ? 'system' : 'operator',
+    });
+    pushNotification(store, {
+      type: 'sla_breach',
+      severity: 'urgent',
+      title: `SLA auto-escalated #${inquiry.id.slice(0, 8)} to HIGH`,
+      body: `"${inquiry.subject}" overdue by ${breached.overdueHours}h — tagged #sla-escalated.`,
+      inquiryId: inquiry.id,
+      assignee: inquiry.assignee || null,
+      actor,
+    });
+  }
+
+  return { escalatedCount: escalatedIds.length, escalatedIds };
+}
+
 const SLA_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
 const slaAlertCooldown = new Map();
 let slaMonitorTimer = null;
@@ -2367,6 +2417,7 @@ async function runAutoSlaMonitorSweep() {
     const nowMs = Date.now();
     const { wokenCount } = wakeDueSnoozedInquiries(store, nowMs, 'Scheduled SLA Monitor');
     const snapshot = computeSlaSnapshot(store);
+    const { escalatedCount } = applySlaBreachAutoEscalation(store, snapshot, 'Scheduled SLA Monitor');
     slaMonitorState.lastRunAt = snapshot.checkedAt;
     slaMonitorState.lastBreachedCount = snapshot.breachedCount;
 
@@ -2417,9 +2468,11 @@ async function runAutoSlaMonitorSweep() {
       });
     }
     const digestSweep = await maybeDispatchScheduledDigest(store, nowMs, 'Scheduled Digest Monitor');
-    if (wokenCount > 0 || newlyBreached.length > 0 || digestSweep.dispatched) {
+    if (wokenCount > 0 || newlyBreached.length > 0 || escalatedCount > 0 || digestSweep.dispatched) {
       await writeStore(store);
-      broadcastSync(wokenCount > 0 ? 'inquiries_updated' : 'settings_updated', { actor: 'sla-monitor' });
+      broadcastSync(wokenCount > 0 || escalatedCount > 0 ? 'inquiries_updated' : 'settings_updated', {
+        actor: 'sla-monitor',
+      });
     }
   } catch (err) {
     console.warn('Scheduled SLA Monitor sweep failed:', err?.message || err);
@@ -2481,6 +2534,12 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
     ? store
     : { ...store, inquiries: store.inquiries.filter((item) => canAccessInquiry(user, item)) };
   const snapshot = computeSlaSnapshot(scopedStore);
+  const { escalatedCount, escalatedIds } = applySlaBreachAutoEscalation(
+    store,
+    snapshot,
+    user.name,
+    (item) => (hasPermission(user, 'viewAllTickets') ? true : canAccessInquiry(user, item)),
+  );
   const alerts = store.alerts || DEFAULT_ALERTS;
   let alertDispatched = false;
   let alertError = null;
@@ -2499,14 +2558,15 @@ app.post('/api/sla/scan', wrap(async (req, res) => {
   logAudit(store, 'sla_breach_scan', 'sla-monitor', {
     breachedCount: snapshot.breachedCount,
     atRiskCount: snapshot.atRiskCount,
+    escalatedCount,
     alertDispatched,
     actor: user.name,
     role: user.role,
   });
   await writeStore(store);
-  broadcastSync(wokenCount > 0 ? 'inquiries_updated' : 'settings_updated', { actor: user.name });
+  broadcastSync(wokenCount > 0 || escalatedCount > 0 ? 'inquiries_updated' : 'settings_updated', { actor: user.name });
 
-  res.json({ ...snapshot, wokenCount, alertDispatched, ...(alertError ? { alertError } : {}) });
+  res.json({ ...snapshot, wokenCount, escalatedCount, escalatedIds, alertDispatched, ...(alertError ? { alertError } : {}) });
 }));
 
 // Shared Routing & Approval Evaluator (Live Intake + Playbook Dry-Run Simulator)

@@ -2379,4 +2379,47 @@ describe('FlowPilot Backend Integration Suite', () => {
     const audDeny = await api(`/api/inquiries/${t.data.id}/reopen`, 'POST', auth(auditorToken), {});
     assert.equal(audDeny.status, 403);
   });
+
+  it('auto-escalates breached normal-priority tickets to high priority and tags #sla-escalated when enabled', async () => {
+    const currentRules = await api('/api/rules', 'GET', auth(managerToken));
+    assert.equal(currentRules.status, 200);
+    const enableRes = await api('/api/rules', 'PATCH', auth(managerToken), {
+      ...currentRules.data,
+      autoEscalateBreachedPriority: true,
+    });
+    assert.equal(enableRes.status, 200);
+    assert.equal(enableRes.data.autoEscalateBreachedPriority, true);
+
+    const normalTicket = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'SLA Escalate Client',
+      email: 'sla-esc@example.com',
+      subject: 'General question about workspace plan',
+      message: 'Could you share a summary of our monthly plan renewal terms?',
+      channel: 'email',
+    });
+    assert.equal(normalTicket.status, 201);
+    assert.equal(normalTicket.data.classification.priority, 'normal');
+
+    const db = new DatabaseSync(tmpDb);
+    const pastDeadline = new Date(Date.now() - 4 * 3600 * 1000).toISOString();
+    db.prepare('UPDATE inquiries SET sla_deadline = ? WHERE id = ?').run(pastDeadline, normalTicket.data.id);
+    db.close();
+
+    const scanRes = await api('/api/sla/scan', 'POST', auth(managerToken));
+    assert.equal(scanRes.status, 200);
+    assert.ok(scanRes.data.escalatedCount >= 1);
+    assert.ok(scanRes.data.escalatedIds.includes(normalTicket.data.id));
+
+    const updatedList = await api('/api/inquiries', 'GET', auth(managerToken));
+    const escalatedTicket = updatedList.data.find((x) => x.id === normalTicket.data.id);
+    assert.equal(escalatedTicket.classification.priority, 'high');
+    assert.ok(escalatedTicket.tags.includes('sla-escalated'));
+
+    const activityRes = await api(`/api/inquiries/${normalTicket.data.id}/activity`, 'GET', auth(managerToken));
+    assert.equal(activityRes.status, 200);
+    assert.ok(activityRes.data.events.some((evt) => evt.type === 'sla_priority_escalated'));
+
+    // Restore default rules cleanly
+    await api('/api/rules', 'PATCH', auth(managerToken), { reset: true });
+  });
 });

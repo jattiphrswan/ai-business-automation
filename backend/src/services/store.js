@@ -22,6 +22,7 @@ export const DEFAULT_RULES = {
   autoRouteByCategory: true,
   autoSlaMonitorEnabled: true,
   slaCheckIntervalMinutes: 5,
+  autoEscalateBreachedPriority: false,
   enforcePiiGuard: true,
   categoryRoutes: {
     billing: 'Sarah Chen (Billing)',

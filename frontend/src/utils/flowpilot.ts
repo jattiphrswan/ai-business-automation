@@ -737,6 +737,10 @@ export function formatAuditEventSummary(entry: { type: string; detail?: Record<s
         : d.fromStatus
           ? `Reopened ticket from ${String(d.fromStatus).replace('_', ' ')} to pending review`
           : 'Reopened ticket for review';
+    case 'sla_priority_escalated':
+      return d.overdueHours
+        ? `Auto-escalated overdue ticket to HIGH priority (${d.overdueHours}h overdue)`
+        : 'Auto-escalated overdue ticket to HIGH priority';
     case 'email_dispatched':
       return `Dispatched customer reply (${d.provider || 'mailer'})`;
     case 'draft_edited':
