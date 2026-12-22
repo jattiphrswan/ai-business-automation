@@ -2264,4 +2264,11 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.equal(summary.data.inquiry.id, billingT.data.id);
     assert.deepEqual(summary.data.inquiry.tags, ['vat-audit']);
   });
+
+  it('includes resolution latency telemetry in Operations Digest snapshot and Markdown', async () => {
+    const digestRes = await api('/api/reports/digest?hours=24', 'GET', auth(managerToken));
+    assert.equal(digestRes.status, 200);
+    assert.ok('avgResolutionHours' in digestRes.data);
+    assert.match(digestRes.data.markdownSummary, /Avg Resolution Speed:/);
+  });
 });

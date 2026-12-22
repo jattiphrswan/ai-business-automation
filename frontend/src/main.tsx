@@ -4562,6 +4562,15 @@ function App() {
                     : 'Collected automatically via Customer Portal'}
                 </p>
               </div>
+
+              <div className="kpi-card">
+                <div className="kpi-header">
+                  <span>Avg Resolution Speed</span>
+                  <Clock size={16} className="text-primary" />
+                </div>
+                <h3>{analyticsData.avgResolutionHours != null ? `${analyticsData.avgResolutionHours}h` : '—'}</h3>
+                <p>Mean time from ticket creation to customer dispatch</p>
+              </div>
             </div>
 
             <div className="analytics-charts-grid">
@@ -4627,6 +4636,37 @@ function App() {
                       </div>
                     </div>
                   ))}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <h2>7-Day Volume &amp; Dispatch Trend</h2>
+                  <p>Daily tickets received vs replies dispatched over the past week.</p>
+                </div>
+                <div className="category-bars">
+                  {(() => {
+                    const maxDaily = Math.max(
+                      1,
+                      ...analyticsData.dailyTrend.map((d) => Math.max(d.received, d.sent)),
+                    );
+                    return analyticsData.dailyTrend.map((day) => (
+                      <div className="bar-row" key={day.date}>
+                        <div className="bar-meta">
+                          <span className="bar-label">{day.date.slice(5)}</span>
+                          <span className="bar-count">
+                            {day.received} in · {day.sent} sent
+                          </span>
+                        </div>
+                        <div className="bar-track">
+                          <div
+                            className="bar-fill cat-feature"
+                            style={{ width: `${Math.round((day.received / maxDaily) * 100)}%` }}
+                          ></div>
+                        </div>
+                      </div>
+                    ));
+                  })()}
                 </div>
               </div>
             </div>

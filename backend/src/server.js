@@ -1231,6 +1231,18 @@ function buildOperationsDigest(store, user, rawHours = 24) {
   const avgCsat = rated.length
     ? Number((rated.reduce((sum, x) => sum + x.csat.rating, 0) / rated.length).toFixed(2))
     : null;
+  let resolvedCount = 0;
+  let resolvedHrsSum = 0;
+  for (const item of visible) {
+    if (!item.sentAt || !item.createdAt) continue;
+    const sMs = Date.parse(item.createdAt);
+    const eMs = Date.parse(item.sentAt);
+    if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+      resolvedHrsSum += (eMs - sMs) / (3600 * 1000);
+      resolvedCount++;
+    }
+  }
+  const avgResolutionHours = resolvedCount > 0 ? Number((resolvedHrsSum / resolvedCount).toFixed(2)) : null;
 
   const catCounts = new Map();
   const tagCounts = new Map();
@@ -1264,6 +1276,7 @@ function buildOperationsDigest(store, user, rawHours = 24) {
     slaAtRiskCount: sla.atRiskCount,
     csatCount: rated.length,
     avgCsat,
+    avgResolutionHours,
     topCategories,
     topTags,
   };
@@ -1271,6 +1284,7 @@ function buildOperationsDigest(store, user, rawHours = 24) {
   const catText = topCategories.length ? topCategories.map((c) => `${c.name} (${c.count})`).join(', ') : 'None';
   const tagText = topTags.length ? topTags.map((t) => `#${t.name} (${t.count})`).join(', ') : 'None';
   const csatText = avgCsat != null ? `${avgCsat}/5 across ${rated.length} response(s)` : 'No ratings recorded yet';
+  const resText = avgResolutionHours != null ? `${avgResolutionHours}h average` : 'No dispatched tickets yet';
   digest.markdownSummary = [
     `# FlowPilot Operations Digest (Last ${periodHours}h)`,
     `Generated: ${generatedAt} by ${user.name}`,
@@ -1281,6 +1295,7 @@ function buildOperationsDigest(store, user, rawHours = 24) {
     `- **Unassigned Open Queue:** ${unassignedOpenCount}`,
     `- **SLA Status:** ${sla.breachedCount} breached · ${sla.atRiskCount} at risk`,
     `- **CSAT Score:** ${csatText}`,
+    `- **Avg Resolution Speed:** ${resText}`,
     `- **Top Categories:** ${catText}`,
     `- **Top Tags:** ${tagText}`,
   ].join('\n');

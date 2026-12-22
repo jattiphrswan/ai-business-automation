@@ -41,6 +41,7 @@ export interface FlowInquiry {
     ratedAt: string;
   };
   tags?: string[];
+  sentAt?: string;
   snooze?: {
     until: string;
     reason?: string;
@@ -198,6 +199,7 @@ export interface OperationsDigestSnapshot {
   slaAtRiskCount: number;
   csatCount: number;
   avgCsat: number | null;
+  avgResolutionHours?: number | null;
   topCategories: { name: string; count: number }[];
   topTags: { name: string; count: number }[];
 }
@@ -208,6 +210,7 @@ export function buildOperationsDigestMarkdown(d: OperationsDigestSnapshot): stri
     : 'None';
   const tags = d.topTags.length ? d.topTags.map((t) => `#${t.name} (${t.count})`).join(', ') : 'None';
   const csatLine = d.avgCsat != null ? `${d.avgCsat}/5 across ${d.csatCount} response(s)` : 'No ratings recorded yet';
+  const resLine = d.avgResolutionHours != null ? `${d.avgResolutionHours}h average` : null;
   return [
     `# FlowPilot Operations Digest (Last ${d.periodHours}h)`,
     `Generated: ${d.generatedAt} by ${d.generatedBy}`,
@@ -218,13 +221,58 @@ export function buildOperationsDigestMarkdown(d: OperationsDigestSnapshot): stri
     `- **Unassigned Open Queue:** ${d.unassignedOpenCount}`,
     `- **SLA Status:** ${d.slaBreachedCount} breached · ${d.slaAtRiskCount} at risk`,
     `- **CSAT Score:** ${csatLine}`,
+    ...(resLine ? [`- **Avg Resolution Speed:** ${resLine}`] : []),
     `- **Top Categories:** ${cats}`,
     `- **Top Tags:** ${tags}`,
   ].join('\n');
 }
 
+export function computeAvgResolutionHours(inquiries: Pick<FlowInquiry, 'createdAt' | 'sentAt'>[]): number | null {
+  let count = 0;
+  let totalHours = 0;
+  for (const item of inquiries || []) {
+    if (!item.sentAt || !item.createdAt) continue;
+    const startMs = Date.parse(item.createdAt);
+    const endMs = Date.parse(item.sentAt);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+      totalHours += (endMs - startMs) / (3600 * 1000);
+      count++;
+    }
+  }
+  return count > 0 ? Number((totalHours / count).toFixed(2)) : null;
+}
+
+export function computeDailyTrend(
+  inquiries: Pick<FlowInquiry, 'createdAt' | 'sentAt'>[],
+  days = 7,
+  nowMs = Date.now(),
+): { date: string; received: number; sent: number }[] {
+  const safeDays = Math.max(1, Math.min(30, days));
+  const buckets = new Map<string, { date: string; received: number; sent: number }>();
+  const dayMs = 24 * 3600 * 1000;
+  for (let i = safeDays - 1; i >= 0; i--) {
+    const key = new Date(nowMs - i * dayMs).toISOString().slice(0, 10);
+    buckets.set(key, { date: key, received: 0, sent: 0 });
+  }
+  for (const item of inquiries || []) {
+    if (item.createdAt) {
+      const createdKey = new Date(item.createdAt).toISOString().slice(0, 10);
+      const bucket = buckets.get(createdKey);
+      if (bucket) bucket.received++;
+    }
+    if (item.sentAt) {
+      const sentKey = new Date(item.sentAt).toISOString().slice(0, 10);
+      const bucket = buckets.get(sentKey);
+      if (bucket) bucket.sent++;
+    }
+  }
+  return Array.from(buckets.values());
+}
+
 export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRules, nowMs = Date.now()) {
   const total = inquiries.length;
+  const dailyTrend = computeDailyTrend(inquiries, 7, nowMs);
+  const avgResolutionHours = computeAvgResolutionHours(inquiries);
   if (total === 0) {
     return {
       categories: [] as { name: string; count: number; pct: number }[],
@@ -238,6 +286,8 @@ export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRul
       csatCount: 0,
       avgCsat: null as number | null,
       positiveCsatPct: null as number | null,
+      avgResolutionHours: null as number | null,
+      dailyTrend,
       csatDistribution: [5, 4, 3, 2, 1].map((stars) => ({ stars, count: 0, pct: 0 })),
       channels: [] as { name: string; count: number; pct: number }[],
     };
@@ -301,6 +351,8 @@ export function computeAnalyticsSummary(inquiries: FlowInquiry[], rules: FlowRul
     csatCount,
     avgCsat: csatCount ? Number((csatSum / csatCount).toFixed(2)) : null,
     positiveCsatPct: csatCount ? Math.round((csatPositive / csatCount) * 100) : null,
+    avgResolutionHours,
+    dailyTrend,
     csatDistribution: [5, 4, 3, 2, 1].map((stars) => ({
       stars,
       count: csatCounts[stars] || 0,

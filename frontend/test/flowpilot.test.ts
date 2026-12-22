@@ -24,6 +24,8 @@ import {
   filterAuditLogsList,
   computeContactHealthSummary,
   buildTicketBriefingMarkdown,
+  computeAvgResolutionHours,
+  computeDailyTrend,
 } from '../src/utils/flowpilot.ts';
 import type { FlowInquiry } from '../src/utils/flowpilot.ts';
 
@@ -453,5 +455,18 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     assert.match(md, /#vip-escalation/);
     assert.match(md, /- \[x\] Confirm contract SLA/);
     assert.match(md, /## Current Reply Draft/);
+  });
+
+  it('computes resolution latency and 7-day volume/dispatch trend buckets accurately', () => {
+    const items = [
+      { createdAt: '2026-12-08T08:00:00.000Z', sentAt: '2026-12-08T10:00:00.000Z' },
+      { createdAt: '2026-12-07T09:00:00.000Z', sentAt: '2026-12-08T09:00:00.000Z' },
+      { createdAt: '2026-12-08T11:00:00.000Z' },
+    ];
+    assert.equal(computeAvgResolutionHours(items), 13);
+    const trend = computeDailyTrend(items, 7, baseNow);
+    assert.equal(trend.length, 7);
+    const todayBucket = trend.find((b) => b.date === '2026-12-08');
+    assert.deepEqual(todayBucket, { date: '2026-12-08', received: 2, sent: 2 });
   });
 });
