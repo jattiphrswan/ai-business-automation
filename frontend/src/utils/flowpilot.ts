@@ -724,9 +724,19 @@ export function formatAuditEventSummary(entry: { type: string; detail?: Record<s
     case 'inquiry_created':
       return `Created via ${d.source || 'UI'} (${d.priority || 'normal'} priority)`;
     case 'inquiry_approved':
+    case 'draft_approved':
       return 'Approved draft for customer dispatch';
     case 'inquiry_rejected':
+    case 'draft_rejected':
       return d.reason ? `Rejected draft: ${d.reason}` : 'Rejected draft';
+    case 'draft_regenerated':
+      return d.tone ? `Regenerated AI draft (${d.tone} tone)` : 'Regenerated AI draft';
+    case 'ticket_reopened':
+      return d.fromStatus === 'rejected'
+        ? 'Resubmitted revised draft for approval'
+        : d.fromStatus
+          ? `Reopened ticket from ${String(d.fromStatus).replace('_', ' ')} to pending review`
+          : 'Reopened ticket for review';
     case 'email_dispatched':
       return `Dispatched customer reply (${d.provider || 'mailer'})`;
     case 'draft_edited':
@@ -850,7 +860,12 @@ export function filterAuditLogsList<T extends AuditEntryLike>(
 ): T[] {
   const groupMatchers: Record<Exclude<AuditGroupKey, 'all'>, (t: string) => boolean> = {
     inquiries: (t) => t === 'inquiry_created' || t === 'customer_reply_received' || t === 'ticket_rated',
-    approvals: (t) => t.includes('draft_') || t === 'bulk_approved' || t === 'inquiry_approved' || t === 'inquiry_rejected',
+    approvals: (t) =>
+      t.includes('draft_') ||
+      t === 'bulk_approved' ||
+      t === 'inquiry_approved' ||
+      t === 'inquiry_rejected' ||
+      t === 'ticket_reopened',
     dispatch: (t) => t.includes('send') || t.includes('sent') || t.includes('alert_') || t.includes('dispatched'),
     governance: (t) =>
       t.startsWith('rules_') ||

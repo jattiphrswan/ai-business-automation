@@ -469,4 +469,27 @@ describe('FlowPilot Frontend Utilities Suite', () => {
     const todayBucket = trend.find((b) => b.date === '2026-12-08');
     assert.deepEqual(todayBucket, { date: '2026-12-08', received: 2, sent: 2 });
   });
+
+  it('summarizes draft rejections, reopen events, and includes ticket_reopened in approvals audit group', () => {
+    assert.equal(
+      formatAuditEventSummary({ type: 'draft_rejected', detail: { reason: 'Missing ETA' } }),
+      'Rejected draft: Missing ETA',
+    );
+    assert.equal(
+      formatAuditEventSummary({ type: 'ticket_reopened', detail: { fromStatus: 'rejected' } }),
+      'Resubmitted revised draft for approval',
+    );
+    assert.equal(
+      formatAuditEventSummary({ type: 'ticket_reopened', detail: { fromStatus: 'sent' } }),
+      'Reopened ticket from sent to pending review',
+    );
+    const logs = [
+      { id: '1', type: 'ticket_reopened', entityId: 'i1', detail: { role: 'employee' }, at: '2026-12-22T10:00:00.000Z' },
+      { id: '2', type: 'contact_updated', entityId: 'c1', detail: { role: 'admin' }, at: '2026-12-22T10:05:00.000Z' },
+    ];
+    assert.deepEqual(
+      filterAuditLogsList(logs, { group: 'approvals' }).map((l) => l.id),
+      ['1'],
+    );
+  });
 });

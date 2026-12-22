@@ -2317,9 +2317,66 @@ describe('FlowPilot Backend Integration Suite', () => {
     assert.ok(handoff.data.reassignedCount >= 1);
     assert.equal(handoff.data.user.openTicketCount, 0);
 
-    // Reactivate Sarah cleanly so rest of workspace state stays clean
+    // Reactivate Sarah cleanly and refresh session token so rest of workspace state stays clean
     await api(`/api/users/${sarahRec.id}/permissions`, 'PATCH', auth(adminToken), {
       active: true,
     });
+    sarahToken = await loginAs('sarah@flowpilot.ai', 'Staff@123');
+  });
+
+  it('notifies assigned operator on draft rejection and supports Resubmit/Reopen to Approval Queue', async () => {
+    const t = await api('/api/inquiries', 'POST', auth(managerToken), {
+      name: 'Reopen Flow Check',
+      email: 'reopen-flow@example.com',
+      subject: 'Invoice refund revision check',
+      message: 'Please review my billing invoice refund timeline.',
+      channel: 'email',
+    });
+    assert.equal(t.status, 201);
+    assert.equal(t.data.assignee, 'Sarah Chen (Billing)');
+
+    // Pending draft cannot be reopened -> 400
+    const badReopen = await api(`/api/inquiries/${t.data.id}/reopen`, 'POST', auth(sarahToken), {});
+    assert.equal(badReopen.status, 400);
+
+    // Manager rejects with reason
+    const rej = await api(`/api/approvals/${t.data.id}/reject`, 'POST', auth(managerToken), {
+      reason: 'Include exact 5-business-day settlement timeline',
+    });
+    assert.equal(rej.status, 200);
+    assert.equal(rej.data.status, 'rejected');
+
+    // Assigned employee receives draft_rejected notification
+    const sarahNotifs = await api('/api/notifications', 'GET', auth(sarahToken));
+    assert.equal(sarahNotifs.status, 200);
+    assert.ok(sarahNotifs.data.items.some((n) => n.type === 'draft_rejected' && n.inquiryId === t.data.id));
+
+    // Employee edits draft then resubmits into pending_approval (clearing rejection box)
+    const edited = await api(`/api/inquiries/${t.data.id}/draft`, 'PATCH', auth(sarahToken), {
+      draft: 'Hi Reopen Flow Check, your refund settles within 5 business days.',
+    });
+    assert.equal(edited.status, 200);
+
+    const resubmitted = await api(`/api/inquiries/${t.data.id}/reopen`, 'POST', auth(sarahToken), {
+      reason: 'Added 5-business-day timeline per feedback',
+    });
+    assert.equal(resubmitted.status, 200);
+    assert.equal(resubmitted.data.status, 'pending_approval');
+    assert.equal(resubmitted.data.decisionReason, undefined);
+
+    // Manager approves resubmitted draft, then recalls approved draft back to pending review
+    const approved = await api(`/api/approvals/${t.data.id}/approve`, 'POST', auth(managerToken), {});
+    assert.equal(approved.status, 200);
+    assert.equal(approved.data.status, 'approved');
+
+    const recalled = await api(`/api/inquiries/${t.data.id}/reopen`, 'POST', auth(managerToken), {});
+    assert.equal(recalled.status, 200);
+    assert.equal(recalled.data.status, 'pending_approval');
+
+    // Auditor lacks editDrafts -> 403
+    const reapproved = await api(`/api/approvals/${t.data.id}/approve`, 'POST', auth(managerToken), {});
+    assert.equal(reapproved.status, 200);
+    const audDeny = await api(`/api/inquiries/${t.data.id}/reopen`, 'POST', auth(auditorToken), {});
+    assert.equal(audDeny.status, 403);
   });
 });

@@ -823,6 +823,7 @@ function App() {
   const [rejectModalInquiry, setRejectModalInquiry] = useState<Inquiry | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [rejecting, setRejecting] = useState(false);
+  const [reopeningId, setReopeningId] = useState<string | null>(null);
   const [storageEngine, setStorageEngine] = useState<string>('sqlite');
   const [mailerInfo, setMailerInfo] = useState<{ provider: string; configured: boolean; from?: string }>({
     provider: 'simulated',
@@ -1673,6 +1674,39 @@ function App() {
       setFeedback({ text: (err as Error).message, type: 'error' });
     } finally {
       if (action === 'reject') setRejecting(false);
+    }
+  }
+
+  async function handleReopenTicket(item: Inquiry) {
+    if (!hasPerm('editDrafts')) {
+      setFeedback({ text: 'Draft editing permission is required to reopen or resubmit drafts.', type: 'error' });
+      return;
+    }
+
+    setReopeningId(item.id);
+    try {
+      const res = await fetch(`${API}/api/inquiries/${item.id}/reopen`, {
+        method: 'POST',
+        headers: authHeaders(undefined, true),
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to reopen ticket for review.');
+      }
+
+      setFeedback({
+        text:
+          item.status === 'rejected'
+            ? 'Revised draft resubmitted to Approval Queue.'
+            : 'Ticket reopened to pending review.',
+        type: 'success',
+      });
+      await fetchData();
+    } catch (err) {
+      setFeedback({ text: (err as Error).message, type: 'error' });
+    } finally {
+      setReopeningId(null);
     }
   }
 
@@ -8589,8 +8623,42 @@ function App() {
                                 <span>Dispatch Permission Required</span>
                               </div>
                             )}
+                            {!item.archivedAt && hasPerm('editDrafts') && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                disabled={reopeningId === item.id}
+                                onClick={() => void handleReopenTicket(item)}
+                              >
+                                <RotateCcw size={14} />
+                                <span>{reopeningId === item.id ? 'Reopening...' : 'Recall to Review'}</span>
+                              </button>
+                            )}
                           </div>
                         )}
+
+                        {/* Resubmit Rejected Draft or Reopen Sent Ticket */}
+                        {(item.status === 'rejected' || item.status === 'sent') &&
+                          !item.archivedAt &&
+                          hasPerm('editDrafts') && (
+                            <div className="decision-actions">
+                              <button
+                                type="button"
+                                className={item.status === 'rejected' ? 'btn-approve' : 'btn-secondary'}
+                                disabled={reopeningId === item.id}
+                                onClick={() => void handleReopenTicket(item)}
+                              >
+                                <RotateCcw size={14} />
+                                <span>
+                                  {reopeningId === item.id
+                                    ? 'Updating...'
+                                    : item.status === 'rejected'
+                                      ? 'Resubmit for Approval'
+                                      : 'Reopen for Follow-Up'}
+                                </span>
+                              </button>
+                            </div>
+                          )}
                       </article>
                     );
                   })

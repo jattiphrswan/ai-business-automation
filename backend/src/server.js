@@ -246,6 +246,10 @@ const replySchema = z.object({
   message: z.string().trim().min(2, 'Reply message must be at least 2 characters').max(5000),
 });
 
+const reopenSchema = z.object({
+  reason: z.string().trim().max(300).optional().default(''),
+});
+
 const publicPortalLookupSchema = z.object({
   email: z.string().trim().email('Valid email address is required'),
   ref: z.string().trim().min(4, 'Ticket reference is required').max(64),
@@ -3800,6 +3804,17 @@ async function handleDecision(req, res, decision) {
   if (reason) inquiry.decisionReason = reason;
 
   logAudit(store, `draft_${decision}`, inquiry.id, { reason, actor: user.name, role: user.role });
+  if (decision === 'rejected') {
+    pushNotification(store, {
+      type: 'draft_rejected',
+      severity: 'warning',
+      title: `Draft rejected on #${inquiry.id.slice(0, 8)}`,
+      body: `${user.name} rejected "${inquiry.subject}": ${reason}`,
+      inquiryId: inquiry.id,
+      assignee: inquiry.assignee || null,
+      actor: user.name,
+    });
+  }
   if (decision === 'approved') {
     await dispatchOutboundEventWebhooks(store, 'inquiry.approved', {
       id: inquiry.id,
@@ -3816,6 +3831,66 @@ async function handleDecision(req, res, decision) {
 
 app.post('/api/approvals/:id/approve', wrap((req, res) => handleDecision(req, res, 'approved')));
 app.post('/api/approvals/:id/reject', wrap((req, res) => handleDecision(req, res, 'rejected')));
+
+// Reopen Approved/Sent Ticket or Resubmit Rejected Draft for Manager Review
+app.post('/api/inquiries/:id/reopen', wrap(async (req, res) => {
+  const auth = await authenticate(req, res);
+  if (!auth) return;
+  const { store, user } = auth;
+  if (denyIfMissingPerm(user, 'editDrafts', res, 'Draft editing permission is required to reopen or resubmit drafts.')) {
+    return;
+  }
+
+  const parsed = reopenSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid reopen payload', issues: parsed.error.flatten() });
+  }
+
+  const inquiry = store.inquiries.find((item) => item.id === req.params.id);
+  if (!inquiry) return res.status(404).json({ error: 'Inquiry not found' });
+  if (!canAccessInquiry(user, inquiry)) {
+    return res.status(403).json({ error: 'You only have access to tickets assigned to you.' });
+  }
+  if (inquiry.archivedAt) {
+    return res.status(400).json({ error: 'Restore this archived ticket before reopening.' });
+  }
+  if (!['rejected', 'approved', 'sent'].includes(inquiry.status)) {
+    return res.status(400).json({ error: 'Only rejected, approved, or sent tickets can be reopened.' });
+  }
+
+  const previousStatus = inquiry.status;
+  const previousDecisionReason = inquiry.decisionReason || '';
+  const now = new Date().toISOString();
+
+  inquiry.status = 'pending_approval';
+  delete inquiry.decisionReason;
+  inquiry.updatedAt = now;
+
+  logAudit(store, 'ticket_reopened', inquiry.id, {
+    fromStatus: previousStatus,
+    toStatus: inquiry.status,
+    ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
+    ...(previousDecisionReason ? { previousDecisionReason } : {}),
+    actor: user.name,
+    role: user.role,
+  });
+
+  if (previousStatus === 'rejected') {
+    pushNotification(store, {
+      type: 'draft_resubmitted',
+      severity: 'info',
+      title: `Revised draft resubmitted on #${inquiry.id.slice(0, 8)}`,
+      body: `${user.name} resubmitted "${inquiry.subject}" for approval review.`,
+      inquiryId: inquiry.id,
+      assignee: inquiry.assignee || null,
+      actor: user.name,
+    });
+  }
+
+  await writeStore(store);
+  broadcastSync('inquiries_updated', { actor: user.name });
+  res.json(inquiry);
+}));
 
 async function dispatchInquiry(inquiry, now = new Date().toISOString(), store = null, actorName = 'Customer Operations Team') {
   if (store?.rules?.enforcePiiGuard !== false) {
